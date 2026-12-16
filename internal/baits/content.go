@@ -18,7 +18,12 @@ import (
 type Gen struct {
 	First, Last, Email, User string
 	Year                     int
-	Canary                   map[string]map[string]string // kind -> data (aws_keys: id/secret/region, web: url)
+	// Honey is the fake person's own made-up domain, where their servers
+	// are (see honey.go).
+	Honey  string
+	Beacon map[string]map[string]string // kind -> data (aws_keys: id/secret/region, web: url)
+
+	ffLogins []ffLogin // (firefoxlogins.go: the same logins in logins.json and logins.db)
 }
 
 var (
@@ -26,8 +31,9 @@ var (
 	lastNames  = []string{"Marsh", "Holloway", "Brennan", "Whitaker", "Calloway", "Prescott", "Lindqvist", "Okafor", "Delgado", "Ashford", "Kowalski", "Navarro", "Fairbanks", "Thornton"}
 	domains    = []string{"outlook.com", "gmail.com", "proton.me", "yahoo.com", "hotmail.com"}
 	pwWords    = []string{"Summer", "Brightwater", "Falcon", "Maple", "Riverside", "Copper", "Winter", "Harbor", "Lucky", "Thunder", "Velvet", "Orchid", "Granite", "Sunset"}
-	// A slice of the BIP-39 English list.
-	seedWords = strings.Fields(`abandon ability able about absorb abstract absurd access accident account accuse acid acoustic
+	// A slice of the BIP-39 English list (not "about": file grabbers skip
+	// files with that word in them, see skipWords).
+	seedWords = strings.Fields(`abandon ability able absorb abstract absurd access accident account accuse acid acoustic
 		across action actor actual adapt address adjust admit adult advance advice afford again agent agree ahead aim air
 		alarm album alert alien allow almost alone alpha already also alter always amazing among amount amused anchor ancient
 		angle animal ankle announce annual answer antenna antique anxiety apart apology appear apple approve april arch arctic
@@ -72,9 +78,10 @@ const (
 
 // NewGen creates a random persona.
 func NewGen() *Gen {
-	g := &Gen{First: pick(firstNames), Last: pick(lastNames), Year: 1980 + rint(20), Canary: map[string]map[string]string{}}
+	g := &Gen{First: pick(firstNames), Last: pick(lastNames), Year: 1980 + rint(20), Beacon: map[string]map[string]string{}}
 	g.User = strings.ToLower(g.First[:1]+g.Last) + fmt.Sprint(g.Year%100)
 	g.Email = strings.ToLower(g.First+"."+g.Last) + fmt.Sprint(g.Year) + "@" + pick(domains)
+	g.Honey = honeyDomain(g.Last, newHoneyTag())
 	return g
 }
 
@@ -93,9 +100,8 @@ func (g *Gen) password() string {
 // genGitCredentials is git's plain-text credential store: one URL per line,
 // with the user name and password (here, tokens) in it.
 func genGitCredentials(g *Gen) []byte {
-	host := strings.ToLower(g.Last) + "-consulting"
-	return []byte(fmt.Sprintf("https://%s:glpat-%s@gitlab.%s.internal\nhttps://deploy:%s@git.%s.internal\n",
-		g.User, randAlnum(20, alnum), host, randAlnum(40, "0123456789abcdef"), host))
+	return []byte(fmt.Sprintf("https://%s:glpat-%s@%s\nhttps://deploy:%s@%s\n",
+		g.User, randAlnum(20, alnum), g.honeyHost("git"), randAlnum(40, "0123456789abcdef"), g.honeyHost("git")))
 }
 
 func genPasswordsTxt(g *Gen) []byte {
@@ -107,13 +113,14 @@ func genPasswordsTxt(g *Gen) []byte {
 		{"amazon", g.Email},
 		{"paypal", g.Email},
 		{"router admin", "admin"},
-		{"work vpn", strings.ToLower(g.First[:1] + g.Last)},
+		{"work vpn", strings.ToLower(g.First[:1]+g.Last) + " @ " + g.honeyHost("vpn")},
+		{"nas", "admin @ https://" + g.honeyHost("nas") + ":5001"},
 		{"steam", g.User + "_gg"},
 	}
 	for _, r := range rows {
 		fmt.Fprintf(&b, "%-14s %-36s / %s\n", r[0], r[1], g.password())
 	}
-	if w := g.Canary["web"]; w["url"] != "" {
+	if w := g.Beacon["web"]; w["url"] != "" {
 		fmt.Fprintf(&b, "\npassword manager backup: %s\n", w["url"])
 	}
 	b.WriteString("\ncrypto wallet seed is in the other file\n")
@@ -155,7 +162,9 @@ func genKdbx(*Gen) []byte {
 }
 
 func genLocalState(g *Gen) []byte {
-	key := base64.StdEncoding.EncodeToString(append([]byte("DPAPI"), randBytes(226)...))
+	// "DPAPI", then a DPAPI blob: stealers check its header before they
+	// try to open it.
+	key := base64.StdEncoding.EncodeToString(append([]byte("DPAPI"), dpapiBlob(206)...))
 	return []byte(fmt.Sprintf(`{"browser":{"enabled_labs_experiments":[],"last_redirect_origin":""},"os_crypt":{"audit_enabled":true,"encrypted_key":"%s"},"profile":{"info_cache":{"Default":{"active_time":%d.0,"name":"%s","user_name":"%s"}},"last_used":"Default"}}`,
 		key, time.Now().Add(-48*time.Hour).Unix(), g.First, g.Email))
 }
@@ -167,11 +176,11 @@ func genPreferences(g *Gen) []byte {
 // leveldb log record framing is irrelevant to a tripwire; what matters is that
 // the files exist where stealers look and contain the strings they grep for.
 func genMetamaskLog(g *Gen) []byte {
-	vault := fmt.Sprintf(`{"data":"%s","iv":"%s","keyMetadata":{"algorithm":"PBKDF2","params":{"iterations":600000}},"salt":"%s"}`,
+	walletLog := fmt.Sprintf(`{"data":"%s","iv":"%s","keyMetadata":{"algorithm":"PBKDF2","params":{"iterations":600000}},"salt":"%s"}`,
 		base64.StdEncoding.EncodeToString(randBytes(420)), base64.StdEncoding.EncodeToString(randBytes(16)), base64.StdEncoding.EncodeToString(randBytes(32)))
 	var b bytes.Buffer
 	b.Write(randBytes(7))
-	b.WriteString(`{"KeyringController":{"vault":"` + strings.ReplaceAll(vault, `"`, `\"`) + `"},"MetaMetricsController":{"participateInMetaMetrics":false}}`)
+	b.WriteString(`{"KeyringController":{"vault":"` + strings.ReplaceAll(walletLog, `"`, `\"`) + `"},"MetaMetricsController":{"participateInMetaMetrics":false}}`)
 	b.Write(randBytes(64))
 	return b.Bytes()
 }
@@ -207,13 +216,39 @@ func genTDF(*Gen) []byte {
 	return append([]byte("TDF$\x8a\x5c\x3f\x00"), randBytes(300+rint(500))...)
 }
 
+// genDiscordLdb is a LevelDB table of Discord's Local Storage with the
+// token in it, as Discord keeps it since 2022: encrypted with the key in its
+// Local State (genDiscordLocalState), after a fixed prefix of Discord's
+// (a video's ID and a colon), as v10, a 12-byte nonce, the AES-GCM ciphertext and its
+// 16-byte tag, in base64. Token grabbers look for that prefix, then read
+// Local State for the key; older ones look for a plain token's shape.
 func genDiscordLdb(g *Gen) []byte {
 	id := base64.RawStdEncoding.EncodeToString([]byte(fmt.Sprint(100000000000000000 + rint(899999999999999999))))
 	token := id + "." + randAlnum(6, alnum) + "." + randAlnum(38, alnum+"-_")
+	sealed := append(append([]byte("v10"), randBytes(12)...), randBytes(len(token)+16)...)
 	var b bytes.Buffer
 	b.Write(randBytes(40))
-	b.WriteString("_https://discord.com\x00\x01token\x01\"" + token + "\"")
+	b.WriteString("_https://discord.com\x00\x01token\x01\"" + parts("dQw4|w9Wg|XcQ:") + base64.StdEncoding.EncodeToString(sealed) + "\"")
 	b.Write(randBytes(120))
+	return b.Bytes()
+}
+
+// genDiscordWebLog is the log of a browser's site storage (LevelDB, as
+// Chromium keeps Local Storage) after a visit to Discord on the web: its
+// origin's record, and the login token as the web app keeps it, plain (only
+// Discord's desktop app seals it). Token grabbers search every browser's
+// Local Storage files for a token's shape.
+func genDiscordWebLog(g *Gen) []byte {
+	id := base64.RawStdEncoding.EncodeToString([]byte(fmt.Sprint(100000000000000000 + rint(899999999999999999))))
+	token := id + "." + randAlnum(6, alnum+"-_") + "." + randAlnum(38, alnum+"-_")
+	var b bytes.Buffer
+	b.Write(randBytes(12))
+	b.WriteString("META:https://discord.com")
+	b.Write(randBytes(10))
+	b.WriteString("_https://discord.com\x00\x01token\x01\"" + token + "\"")
+	b.Write(randBytes(24))
+	fmt.Fprintf(&b, "_https://discord.com\x00\x01user_id_cache\x01\"%d\"", 100000000000000000+rint(899999999999999999))
+	b.Write(randBytes(60))
 	return b.Bytes()
 }
 
@@ -223,7 +258,7 @@ func genSiteManager(g *Gen) []byte {
 <FileZilla3 version="3.67.1" platform="windows">
 	<Servers>
 		<Server>
-			<Host>ftp.%s-studio.net</Host>
+			<Host>%s</Host>
 			<Port>21</Port>
 			<Protocol>0</Protocol>
 			<Type>0</Type>
@@ -234,7 +269,7 @@ func genSiteManager(g *Gen) []byte {
 		</Server>
 	</Servers>
 </FileZilla3>
-`, strings.ToLower(g.Last), g.User, pw))
+`, g.honeyHost("files"), g.User, pw))
 }
 
 func genRecentServers(g *Gen) []byte {
@@ -243,7 +278,7 @@ func genRecentServers(g *Gen) []byte {
 <FileZilla3 version="3.67.1" platform="windows">
 	<RecentServers>
 		<Server>
-			<Host>%d.%d.%d.%d</Host>
+			<Host>%s</Host>
 			<Port>22</Port>
 			<Protocol>1</Protocol>
 			<User>root</User>
@@ -251,12 +286,12 @@ func genRecentServers(g *Gen) []byte {
 		</Server>
 	</RecentServers>
 </FileZilla3>
-`, 45+rint(100), rint(255), rint(255), 1+rint(250), pw))
+`, g.honeyHost("files"), pw))
 }
 
 func genAWSCredentials(g *Gen) []byte {
 	id, secret, region := "AKIA"+randAlnum(16, upperDigits), randAlnum(40, alnum+"+/"), "us-east-1"
-	if c := g.Canary["aws_keys"]; c["id"] != "" {
+	if c := g.Beacon["aws_keys"]; c["id"] != "" {
 		id, secret = c["id"], c["secret"]
 		if c["region"] != "" {
 			region = c["region"]
@@ -268,7 +303,7 @@ func genAWSCredentials(g *Gen) []byte {
 
 func genAWSConfig(g *Gen) []byte {
 	region := "us-east-1"
-	if c := g.Canary["aws_keys"]; c["region"] != "" {
+	if c := g.Beacon["aws_keys"]; c["region"] != "" {
 		region = c["region"]
 	}
 	return []byte(fmt.Sprintf("[default]\r\nregion = %s\r\noutput = json\r\n", region))
@@ -290,17 +325,9 @@ func genProfilesIni(profile string) []byte {
 	return []byte("[Profile0]\r\nName=default-release\r\nIsRelative=1\r\nPath=Profiles/" + profile + "\r\nDefault=1\r\n\r\n[General]\r\nStartWithLastProfile=1\r\nVersion=2\r\n")
 }
 
-func genFirefoxLogins(g *Gen) []byte {
-	enc := func() string {
-		return base64.StdEncoding.EncodeToString(append([]byte{0x30, 0x7a, 0x04, 0x10}, randBytes(118)...))
-	}
-	return []byte(fmt.Sprintf(`{"nextId":3,"logins":[{"id":1,"hostname":"https://accounts.google.com","encryptedUsername":"%s","encryptedPassword":"%s","encType":1,"timesUsed":14},{"id":2,"hostname":"https://www.paypal.com","encryptedUsername":"%s","encryptedPassword":"%s","encType":1,"timesUsed":3}],"version":3}`,
-		enc(), enc(), enc(), enc()))
-}
-
 // Persona serialises the fake identity so repairs recreate consistent content.
 func (g *Gen) Persona() map[string]string {
-	return map[string]string{"first": g.First, "last": g.Last, "email": g.Email, "user": g.User, "year": fmt.Sprint(g.Year)}
+	return map[string]string{"first": g.First, "last": g.Last, "email": g.Email, "user": g.User, "year": fmt.Sprint(g.Year), "honey": g.Honey}
 }
 
 // GenFromPersona restores a Gen (falls back to a fresh persona).
@@ -311,5 +338,32 @@ func GenFromPersona(p map[string]string) *Gen {
 	}
 	g.First, g.Last, g.Email, g.User = p["first"], p["last"], p["email"], p["user"]
 	fmt.Sscan(p["year"], &g.Year)
+	g.Honey = HoneyDomainOf(p)
 	return g
+}
+
+// The gcloud command's own token databases (Linux).
+
+func gcloudAccount(g *Gen) string { return g.Email }
+
+func genGcloudCredentials(g *Gen) []byte {
+	value := fmt.Sprintf(`{"client_id": "32555940559.apps.googleusercontent.com", "client_secret": "%s", "refresh_token": "1//0%s", "type": "authorized_user", "universe_domain": "googleapis.com"}`,
+		randAlnum(24, alnum+"-_"), randAlnum(100, alnum+"-_"))
+	return buildSQLite([]sqlTable{{
+		name: "credentials", sql: "CREATE TABLE credentials (account_id TEXT PRIMARY KEY, value BLOB)",
+		rows: [][]any{{gcloudAccount(g), value}},
+	}}, 1+rint(3))
+}
+
+func genGcloudTokens(g *Gen) []byte {
+	return buildSQLite([]sqlTable{{
+		name: "access_tokens",
+		sql:  "CREATE TABLE access_tokens (account_id TEXT PRIMARY KEY, access_token TEXT, token_expiry TIMESTAMP, rapt_token TEXT, id_token TEXT)",
+		rows: [][]any{{gcloudAccount(g), "ya29.a0" + randAlnum(180, alnum+"-_"), past(30).UTC().Format("2006-01-02 15:04:05.000000"), nil, nil}},
+	}}, 1+rint(3))
+}
+
+func genGcloudADC(g *Gen) []byte {
+	return []byte(fmt.Sprintf("{\n  \"client_id\": \"32555940559.apps.googleusercontent.com\",\n  \"client_secret\": \"%s\",\n  \"refresh_token\": \"1//0%s\",\n  \"type\": \"authorized_user\"\n}\n",
+		randAlnum(24, alnum+"-_"), randAlnum(100, alnum+"-_")))
 }

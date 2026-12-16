@@ -3,47 +3,27 @@ package ui
 import (
 	"errors"
 	"fmt"
-	"github.com/vulnix0x4/a-better-antivirus/internal/platform"
-	"net/mail"
-	"net/url"
-	"strconv"
 	"strings"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/platform"
 
 	"github.com/charmbracelet/huh"
 
 	"github.com/vulnix0x4/a-better-antivirus/internal/baits"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/install"
-	"github.com/vulnix0x4/a-better-antivirus/internal/minertrap"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
-)
-
-// TrapsAvailable says which traps setup offers: the clipboard bait and the
-// miner trap, where they work. (The previews show the Windows screens from
-// any system.)
-var TrapsAvailable = func() (clipboard, miners bool) {
-	return install.ClipboardBaitSupported(), minertrap.Supported()
-}
-
-// The two traps' questions, in the words of the setup program too
-// (installer/aba.iss).
-const (
-	clippersTitle = "Detect clippers?"
-	clippersWhy   = "Clippers swap a crypto wallet address you copy for the attacker's. When you're away from your PC, ABA puts a fake address on the clipboard and freezes any program that swaps it. Your clipboard is put back."
-	minersTitle   = "Detect hidden crypto miners?"
-	minersWhy     = "Hidden crypto miners use your " + platform.PC + " to make money for someone else. ABA points the known mining pools at a fake one on this " + platform.PC + " and freezes any program that tries to mine there. Turn it off if you mine on purpose."
 )
 
 // WizardInput is what the wizard knows before asking.
 type WizardInput struct {
 	User     config.UserInfo
 	Plan     []baits.Availability
-	Existing *config.Config  // nil on first install
-	Secrets  *config.Secrets // may be empty
-	Change   bool            // `aba configure`: start on "Change settings"
+	Existing *config.Config // nil on first install
+	Change   bool           // `aba configure`: start on "Change settings"
 }
 
-// Setup modes. A first install offers Recommended (three questions) or
+// Setup modes. A first install offers Recommended or
 // Customize (everything); a re-run offers Keep (repair/upgrade with the
 // current settings) or Customize.
 const (
@@ -54,9 +34,8 @@ const (
 
 // wizard is the setup form plus what turns its answers into install options.
 type wizard struct {
-	form    *huh.Form
-	finish  func() (install.Options, bool)
-	setMode func(mode, phone string) // previews: walk a given path
+	form   *huh.Form
+	finish func() (install.Options, bool)
 }
 
 // RunWizard asks everything and returns install options. ok=false if cancelled.
@@ -82,25 +61,19 @@ func KeepOptions(in WizardInput) install.Options {
 		// whether it wants them. Nobody is being asked here, so nothing changes.
 		o.AutoUpdate = in.Existing.AutoUpdate
 	}
-	// The same for the traps: what's there stays (nil: as it is).
-	o.ClipboardBait, o.MinerTrap = nil, nil
 	return o
 }
 
 func newWizard(in WizardInput) *wizard {
 	ex := in.Existing
-	sec := in.Secrets
-	if sec == nil {
-		sec = &config.Secrets{}
-	}
-	o := install.Options{CleanRecent: true, Preset: "balanced", LearningDays: 3, PhoneMinTier: config.TierWarn}
+	o := install.Options{CleanRecent: true, Preset: "balanced"}
 	mode := modeRecommended
 	if ex != nil {
 		mode = modeKeep
 		if in.Change {
 			mode = modeCustom
 		}
-		o.Preset, o.CleanRecent, o.PhoneMinTier, o.KeepLearning, o.LearningDays = ex.Preset, ex.CleanRecent, ex.PhoneMinTier, true, 0
+		o.Preset, o.CleanRecent = ex.Preset, ex.CleanRecent
 		for _, b := range ex.Baits {
 			if b.Path != "" {
 				o.CustomBaits = append(o.CustomBaits, b.Path)
@@ -188,75 +161,13 @@ func newWizard(in WizardInput) *wizard {
 		return out
 	}
 
-	learning := strconv.Itoa(o.LearningDays)
-	learnOpts := []huh.Option[string]{
-		huh.NewOption("3 days "+Fainter.Render("recommended"), "3"),
-		huh.NewOption("7 days", "7"),
-		huh.NewOption("No, respond fully right away", "0"),
-	}
-	if ex != nil {
-		learnOpts = append([]huh.Option[string]{huh.NewOption("Keep the current setting", "keep")}, learnOpts...)
-		learning = "keep"
-	}
-
-	// ---- phone ----
-	p := sec.Phone
-	phoneKind := p.Kind
-	ntfyServer, ntfyTopic, ntfyToken := p.Ntfy.Server, p.Ntfy.Topic, p.Ntfy.Token
-	if ntfyServer == "" {
-		ntfyServer = "https://ntfy.sh"
-	}
-	if ntfyTopic == "" {
-		ntfyTopic = "aba-" + strings.ToLower(randomWord())
-	}
-	poApp, poUser := p.Pushover.AppToken, p.Pushover.UserKey
-	webhook := p.Discord.WebhookURL
-	em := p.Email
-	emPort := "587"
-	if em.Port != 0 {
-		emPort = strconv.Itoa(em.Port)
-	}
-	minTier := string(o.PhoneMinTier)
-
-	// ---- extras ----
-	canaryOn := sec.Canary.Email != ""
-	canaryEmail := sec.Canary.Email
 	cleanRecent := o.CleanRecent
 	// Configs from before auto-update existed haven't chosen yet: suggest on.
 	updateUnasked := ex != nil && ex.Version < 2
 	autoUpdate := ex == nil || updateUnasked || ex.AutoUpdate
-	// The traps: recommended, so suggested on, except to an install that
-	// already chose (from config version 5, setup asks).
-	clipOK, minerOK := TrapsAvailable()
-	trapsUnasked := ex != nil && ex.Version < config.TrapsAskedSince
-	catchClippers := ex == nil || trapsUnasked || ex.ClipboardBait
-	catchMiners := ex == nil || trapsUnasked || ex.MinerTrap
-	var trapFields []huh.Field
-	if clipOK {
-		trapFields = append(trapFields, huh.NewConfirm().Title(clippersTitle).
-			Description(Good.Render("Recommended.")+" "+clippersWhy).
-			Affirmative("Yes, detect them").Negative("No").Value(&catchClippers))
-	}
-	if minerOK {
-		trapFields = append(trapFields, huh.NewConfirm().Title(minersTitle).
-			Description(Good.Render("Recommended, unless you mine crypto on this "+platform.PC+" yourself.")+" "+minersWhy).
-			Affirmative("Yes, detect them").Negative("No").Value(&catchMiners))
-	}
-	trapsAsked := func() bool { return len(trapFields) > 0 && (mode != modeKeep || trapsUnasked) }
-	trapGroup := trapFields
-	if len(trapGroup) == 0 {
-		trapGroup = []huh.Field{huh.NewNote()} // never shown: a group can't be empty
-	}
 	confirm := true
 
 	custom := func() bool { return mode == modeCustom }
-	notEmpty := func(s string) error {
-		if strings.TrimSpace(s) == "" {
-			return errors.New("required")
-		}
-		return nil
-	}
-
 	// ---- the intro ----
 	var intro *huh.Note
 	var modeSel *huh.Select[string]
@@ -266,7 +177,7 @@ func newWizard(in WizardInput) *wizard {
 				Dim.Render("Protecting ") + Plain.Render(in.User.Name) + Dim.Render("  ·  "+in.User.Profile)))
 		modeSel = huh.NewSelect[string]().Title("How would you like to set it up?").Options(
 			huh.NewOption("Recommended  "+Fainter.Render(fmt.Sprintf("%d baits · Balanced response · a few quick questions", len(o.Baits))), modeRecommended),
-			huh.NewOption("Customize    "+Fainter.Render("pick baits, response, phone alerts and extras"), modeCustom),
+			huh.NewOption("Customize    "+Fainter.Render("pick baits, response, and updates"), modeCustom),
 		).Value(&mode)
 	} else {
 		intro = huh.NewNote().Title("Change your setup").Description(noteText(
@@ -274,7 +185,7 @@ func newWizard(in WizardInput) *wizard {
 				Dim.Render("Your alerts, trusted programs and planted baits are kept either way.")))
 		modeSel = huh.NewSelect[string]().Title("What would you like to do?").Options(
 			huh.NewOption("Keep my settings  "+Fainter.Render("repair or upgrade the install, change nothing"), modeKeep),
-			huh.NewOption("Change settings   "+Fainter.Render("baits, response, phone alerts, extras"), modeCustom),
+			huh.NewOption("Change settings   "+Fainter.Render("baits, response, and updates"), modeCustom),
 		).Value(&mode)
 	}
 
@@ -309,71 +220,6 @@ func newWizard(in WizardInput) *wizard {
 		).WithHideFunc(func() bool { return !custom() || o.Preset != "custom" }),
 
 		huh.NewGroup(
-			huh.NewSelect[string]().Title("Start in learning mode?").
-				Description("Critical threats are stopped either way. Learning mode only holds back the response to merely suspicious programs for a few days, so your own apps just raise an alert you can answer with one click: \"It's mine\".").
-				Options(learnOpts...).Value(&learning),
-		).WithHideFunc(func() bool { return !custom() || !warnResponds(o.Preset, warnActs) }),
-
-		huh.NewGroup(
-			huh.NewSelect[string]().Title("Get alerts on your phone too?").
-				Description("They reach you when you're away, and still get out while the "+platform.PC+" is isolated.").
-				Options(
-					huh.NewOption("Not now", ""),
-					huh.NewOption("ntfy      "+Fainter.Render("free app, no account: the easiest"), "ntfy"),
-					huh.NewOption("Discord   "+Fainter.Render("a webhook into your server"), "discord"),
-					huh.NewOption("Pushover  "+Fainter.Render("if you already use it"), "pushover"),
-					huh.NewOption("Email     "+Fainter.Render("through your mail provider's SMTP"), "email"),
-				).Value(&phoneKind),
-		).WithHideFunc(func() bool { return mode == modeKeep }),
-
-		huh.NewGroup(
-			huh.NewNote().Title("Phone alerts with ntfy").Description(noteText(
-				Good.Render("1")+"  Install the free "+Plain.Render("ntfy")+" app from the App Store or Google Play.\n"+
-					Good.Render("2")+"  Tap "+Plain.Render("+")+" and subscribe to the topic below.\n"+
-					Good.Render("3")+"  That's it. Setup ends by sending a test, so you'll know it works.")),
-			huh.NewInput().Title("Topic").Description("Anyone who knows it can read your alerts, so keep it hard to guess.").Value(&ntfyTopic).Validate(notEmpty),
-			huh.NewInput().Title("Server").Value(&ntfyServer).Validate(validURL),
-			huh.NewInput().Title("Access token").Description("Only for protected topics on your own server.").EchoMode(huh.EchoModePassword).Value(&ntfyToken),
-		).WithHideFunc(func() bool { return mode == modeKeep || phoneKind != "ntfy" }),
-		huh.NewGroup(
-			huh.NewInput().Title("Discord webhook URL").Description("Server Settings › Integrations › Webhooks › New Webhook › Copy Webhook URL").EchoMode(huh.EchoModePassword).Value(&webhook).Validate(validURL),
-		).WithHideFunc(func() bool { return mode == modeKeep || phoneKind != "discord" }),
-		huh.NewGroup(
-			huh.NewInput().Title("Pushover application token").EchoMode(huh.EchoModePassword).Value(&poApp).Validate(notEmpty),
-			huh.NewInput().Title("Pushover user key").EchoMode(huh.EchoModePassword).Value(&poUser).Validate(notEmpty),
-		).WithHideFunc(func() bool { return mode == modeKeep || phoneKind != "pushover" }),
-		huh.NewGroup(
-			huh.NewInput().Title("SMTP server").Placeholder("smtp.gmail.com").Value(&em.Host).Validate(notEmpty),
-			huh.NewInput().Title("Port").Description("587 = STARTTLS, 465 = TLS").Value(&emPort).Validate(func(s string) error {
-				if _, err := strconv.Atoi(s); err != nil {
-					return errors.New("a number")
-				}
-				return nil
-			}),
-			huh.NewInput().Title("Username").Value(&em.Username),
-			huh.NewInput().Title("Password").Description("For Gmail and Outlook, an app password.").EchoMode(huh.EchoModePassword).Value(&em.Password),
-			huh.NewInput().Title("Send alerts to").Value(&em.To).Validate(validEmail),
-		).WithHideFunc(func() bool { return mode == modeKeep || phoneKind != "email" }),
-		huh.NewGroup(
-			huh.NewSelect[string]().Title("Which alerts should reach your phone?").Options(
-				huh.NewOption("Suspicious and critical "+Fainter.Render("recommended"), string(config.TierWarn)),
-				huh.NewOption("Critical only", string(config.TierCritical)),
-				huh.NewOption("Everything", string(config.TierInfo)),
-			).Value(&minTier),
-		).WithHideFunc(func() bool { return !custom() || phoneKind == "" }),
-
-		huh.NewGroup(trapGroup...).WithHideFunc(func() bool { return !trapsAsked() }),
-
-		huh.NewGroup(
-			huh.NewConfirm().Title("Add canary tokens?").
-				Description("ABA hides fake AWS keys and a tracking link inside your baits, made with the free canarytokens.org service. If a stealer gets away with your files and USES them later, you get an email, even if this "+platform.PC+" never got the chance to warn you.\n"+
-					Fainter.Render("Your email address is shared with canarytokens.org.")).
-				Affirmative("Yes").Negative("No").Value(&canaryOn),
-		).WithHideFunc(func() bool { return !custom() }),
-		huh.NewGroup(
-			huh.NewInput().Title("Email for canary alerts").Value(&canaryEmail).Validate(validEmail),
-		).WithHideFunc(func() bool { return !custom() || !canaryOn }),
-		huh.NewGroup(
 			huh.NewConfirm().Title("Keep baits out of your Recent files?").
 				Description("If you open a bait yourself, Windows lists it under Recent files, and apps like Copilot then read it. ABA removes those shortcuts automatically.").
 				Affirmative("Yes").Negative("No").Value(&cleanRecent),
@@ -381,18 +227,14 @@ func newWizard(in WizardInput) *wizard {
 
 		huh.NewGroup(
 			huh.NewConfirm().Title("Keep A Better Antivirus up to date automatically?").
-				Description("Once a day it checks GitHub and installs a new version, but only if the release is signed with ABA's release key and the download matches its signed checksum.").
+				Description("Once a day it checks ABA's update site and installs a new version, but only if the release is signed with ABA's release key and the download matches its signed checksum.").
 				Affirmative("Yes, automatically").Negative("No, I'll update myself").Value(&autoUpdate),
 		).WithHideFunc(func() bool { return mode == modeKeep && !updateUnasked }),
 
 		huh.NewGroup(
 			huh.NewNote().Title("Ready").DescriptionFunc(func() string {
-				tr := trapAnswers{asked: trapsAsked(), clipOK: clipOK, minerOK: minerOK, clippers: catchClippers, miners: catchMiners}
-				if !tr.asked && ex != nil {
-					tr.clippers, tr.miners = ex.ClipboardBait, ex.MinerTrap
-				}
-				return noteText(reviewSummary(mode, len(o.Baits)+len(o.CustomBaits), o.Preset, phoneKind, ntfyTopic, canaryOn && custom() || (mode == modeKeep && canaryEmail != ""), autoUpdate, learning, warnResponds(o.Preset, warnActs), tr))
-			}, []any{&mode, &o.Baits, &o.Preset, &phoneKind, &ntfyTopic, &canaryOn, &autoUpdate, &learning, &warnActs, &catchClippers, &catchMiners}),
+				return noteText(reviewSummary(mode, len(o.Baits)+len(o.CustomBaits), o.Preset, autoUpdate))
+			}, []any{&mode, &o.Baits, &o.Preset, &autoUpdate, &warnActs}),
 			huh.NewConfirm().Title(map[bool]string{true: "Go ahead?", false: "Install A Better Antivirus?"}[ex != nil]).
 				Affirmative(map[bool]string{true: "Apply", false: "Install"}[ex != nil]).Negative("Cancel").Value(&confirm),
 		),
@@ -402,23 +244,11 @@ func newWizard(in WizardInput) *wizard {
 		if !confirm {
 			return o, false
 		}
-		// The traps: set as answered, and only when they were asked about.
-		o.ClipboardBait, o.MinerTrap = nil, nil
-		if trapsAsked() {
-			if clipOK {
-				o.ClipboardBait = &catchClippers
-			}
-			if minerOK {
-				o.MinerTrap = &catchMiners
-			}
-		}
 		if mode == modeKeep && ex != nil {
 			// Same settings as now; only the install itself is redone.
 			if ex.Preset == "custom" {
 				o.Responses = ex.Responses
 			}
-			o.Phone = sec.Phone
-			o.CanaryEmail = sec.Canary.Email
 			o.AutoUpdate = autoUpdate
 			return o, true
 		}
@@ -434,43 +264,11 @@ func newWizard(in WizardInput) *wizard {
 		if mode == modeRecommended && !plantSynced {
 			o.Baits = without(o.Baits, syncIDs)
 		}
-		if mode == modeRecommended || !warnResponds(o.Preset, warnActs) {
-			if learning != "keep" {
-				learning = "0" // nothing for learning mode to hold back with this response
-			}
-		}
-		if learning == "keep" {
-			o.KeepLearning = true
-		} else {
-			o.KeepLearning = false
-			o.LearningDays, _ = strconv.Atoi(learning)
-		}
-		o.PhoneMinTier = config.Tier(minTier)
 		o.CleanRecent = cleanRecent
 		o.AutoUpdate = autoUpdate
-		o.Phone = config.PhoneConfig{Kind: phoneKind}
-		switch phoneKind {
-		case "ntfy":
-			o.Phone.Ntfy = config.NtfyConfig{Server: strings.TrimSpace(ntfyServer), Topic: strings.TrimSpace(ntfyTopic), Token: ntfyToken}
-		case "discord":
-			o.Phone.Discord = config.DiscordConfig{WebhookURL: strings.TrimSpace(webhook)}
-		case "pushover":
-			o.Phone.Pushover = config.PushoverConfig{AppToken: strings.TrimSpace(poApp), UserKey: strings.TrimSpace(poUser)}
-		case "email":
-			em.Port, _ = strconv.Atoi(emPort)
-			em.ImplicitTLS = em.Port == 465
-			em.Host, em.To = strings.TrimSpace(em.Host), strings.TrimSpace(em.To)
-			o.Phone.Email = em
-		}
-		if canaryOn && custom() {
-			o.CanaryEmail = strings.TrimSpace(canaryEmail)
-		} else if mode == modeRecommended {
-			o.CanaryEmail = ""
-		}
 		return o, true
 	}
-	setMode := func(m, phone string) { mode, phoneKind = m, phone }
-	return &wizard{form: form, finish: finish, setMode: setMode}
+	return &wizard{form: form, finish: finish}
 }
 
 // presetDetail explains a response preset in plain words.
@@ -488,41 +286,10 @@ func presetDetail(id string) string {
 	return ""
 }
 
-// trapAnswers is what the review says about the traps.
-type trapAnswers struct {
-	asked            bool // the questions were on screen
-	clipOK, minerOK  bool // offered on this system
-	clippers, miners bool
-}
-
-// rows are the review's lines about the traps.
-func (t trapAnswers) rows() [][2]string {
-	var rows [][2]string
-	if t.clipOK {
-		if t.clippers {
-			rows = append(rows, [2]string{"Clippers", "detected" + Fainter.Render("  ·  a fake wallet address when you're away from your PC")})
-		} else {
-			rows = append(rows, [2]string{"Clippers", Fainter.Render("not watched  ·  turn on later with ") + Code.Render("aba clipboard on")})
-		}
-	}
-	if t.minerOK {
-		if t.miners {
-			rows = append(rows, [2]string{"Miners", "detected" + Fainter.Render("  ·  a fake mining pool on this "+platform.PC)})
-		} else {
-			rows = append(rows, [2]string{"Miners", Fainter.Render("not watched  ·  turn on later with ") + Code.Render("aba miners on")})
-		}
-	}
-	return rows
-}
-
-// reviewSummary is the last screen before installing: what's about to happen.
-func reviewSummary(mode string, nBaits int, preset, phone, topic string, canary, autoUpdate bool, learning string, learningMatters bool, traps trapAnswers) string {
+func reviewSummary(mode string, nBaits int, preset string, autoUpdate bool) string {
 	if mode == modeKeep {
 		s := "ABA will be reinstalled in place with your current settings:\n" +
 			Fainter.Render("program files, the background service, Windows auditing and your baits are checked and repaired.")
-		if traps.asked {
-			s += "\n\nAnd from now on:\n" + KV(traps.rows())
-		}
 		return s
 	}
 	name := map[string]string{"alert": "Alert only", "balanced": "Balanced", "strict": "Strict", "custom": "Custom"}[preset]
@@ -530,21 +297,6 @@ func reviewSummary(mode string, nBaits int, preset, phone, topic string, canary,
 		{"Baits", fmt.Sprintf("%d fake files and app profiles", nBaits)},
 		{"Response", name + Fainter.Render("  ·  "+presetShort(preset))},
 	}
-	if learningMatters && learning != "0" && learning != "keep" && mode == modeCustom {
-		rows = append(rows, [2]string{"Learning", learning + " days" + Fainter.Render("  ·  critical threats are stopped from the start")})
-	}
-	switch phone {
-	case "":
-		rows = append(rows, [2]string{"Phone", Fainter.Render("off  ·  turn on later with ") + Code.Render("aba configure")})
-	case "ntfy":
-		rows = append(rows, [2]string{"Phone", "ntfy, topic " + topic + Fainter.Render("  ·  a test is sent at the end")})
-	default:
-		rows = append(rows, [2]string{"Phone", strings.ToUpper(phone[:1]) + phone[1:] + Fainter.Render("  ·  a test is sent at the end")})
-	}
-	if canary {
-		rows = append(rows, [2]string{"Canary", "on"})
-	}
-	rows = append(rows, traps.rows()...)
 	if autoUpdate {
 		rows = append(rows, [2]string{"Updates", "automatic" + Fainter.Render("  ·  signed releases only")})
 	} else {
@@ -573,11 +325,13 @@ func noteText(s string) string {
 }
 
 // KeyMap is huh's default without type-to-filter (the lists are short, and
-// the "/ filter" hint is just noise).
+// the "/ filter" hint is just noise). Lists are ticked with Space (or x):
+// the footer says Space, as the prompts do.
 func KeyMap() *huh.KeyMap {
 	k := huh.NewDefaultKeyMap()
 	k.Select.Filter.SetEnabled(false)
 	k.MultiSelect.Filter.SetEnabled(false)
+	k.MultiSelect.Toggle.SetHelp("space", "tick")
 	return k
 }
 
@@ -588,41 +342,6 @@ func lowerFirst(s string) string {
 	return strings.ToLower(s[:1]) + s[1:]
 }
 
-// warnResponds reports whether suspicious (warn) readers get any response
-// beyond an alert; only then does learning mode change anything.
-func warnResponds(preset string, customWarn []string) bool {
-	if preset == "custom" {
-		return len(customWarn) > 0
-	}
-	p, ok := config.PresetByID(preset)
-	return ok && len(p.Responses[config.TierWarn]) > 0
-}
-
-func validURL(s string) error {
-	u, err := url.Parse(strings.TrimSpace(s))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return errors.New("enter a full URL starting with https://")
-	}
-	return nil
-}
-
-func validEmail(s string) error {
-	if _, err := mail.ParseAddress(strings.TrimSpace(s)); err != nil {
-		return errors.New("enter a valid email address")
-	}
-	return nil
-}
-
-func randomWord() string {
-	const letters = "abcdefghijkmnpqrstuvwxyz23456789"
-	b := make([]byte, 10)
-	for i := range b {
-		b[i] = letters[int(randByte())%len(letters)]
-	}
-	return string(b)
-}
-
-// without returns xs minus the ones in drop.
 func without(xs, drop []string) []string {
 	skip := map[string]bool{}
 	for _, d := range drop {

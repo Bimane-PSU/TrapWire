@@ -65,12 +65,12 @@ func TestPlan(t *testing.T) {
 
 func TestGeneratorsProduceTemptingContent(t *testing.T) {
 	g := NewGen()
-	g.Canary["aws_keys"] = map[string]string{"id": "AKIATESTCANARY000001", "secret": "s3cr3t"}
+	g.Beacon["aws_keys"] = map[string]string{"id": "AKIATESTCANARY000001", "secret": "s3cr3t"}
 	if s := string(genPasswordsTxt(g)); !strings.Contains(s, g.Email) || strings.Count(s, "/") < 5 {
 		t.Errorf("passwords.txt: %q", s)
 	}
 	if s := string(genAWSCredentials(g)); !strings.Contains(s, "AKIATESTCANARY000001") {
-		t.Errorf("aws creds should use canary keys: %q", s)
+		t.Errorf("aws creds should use bait keys: %q", s)
 	}
 	db := genLoginData(g)
 	if len(db) <= 4096 || !bytes.HasPrefix(db, []byte("SQLite format 3\x00")) || db[100] != 0x0D || !bytes.Contains(db, []byte(g.Email)) && !bytes.Contains(db, []byte(g.User)) {
@@ -126,13 +126,12 @@ func makeShortcut(t *testing.T, lnk, target string) {
 // The Copilot false alarm came from a Recent-files shortcut to a bait:
 // CleanRecent must find and delete exactly those, and nothing else.
 func TestCleanRecentRemovesOnlyBaitShortcuts(t *testing.T) {
-	root := t.TempDir()
-	bait := filepath.Join(root, "Desktop", "passwords.txt")
-	other := filepath.Join(root, "Desktop", "holiday.txt")
-	os.MkdirAll(filepath.Dir(bait), 0o755)
+	u := testUser(t)
+	bait := filepath.Join(u.Desktop, "passwords.txt")
+	other := filepath.Join(u.Desktop, "holiday.txt")
 	os.WriteFile(bait, []byte("x"), 0o644)
 	os.WriteFile(other, []byte("x"), 0o644)
-	recent := filepath.Join(root, "Roaming", `Microsoft\Windows\Recent`)
+	recent := filepath.Join(u.RoamingAppData, `Microsoft\Windows\Recent`)
 	os.MkdirAll(recent, 0o755)
 	baitLnk, otherLnk := filepath.Join(recent, "passwords.lnk"), filepath.Join(recent, "holiday.lnk")
 	makeShortcut(t, baitLnk, bait)
@@ -142,7 +141,14 @@ func TestCleanRecentRemovesOnlyBaitShortcuts(t *testing.T) {
 	if got := LnkTarget(b); paths.Key(got) != paths.Key(bait) {
 		t.Fatalf("LnkTarget = %q, want %q", got, bait)
 	}
-	removed := CleanRecent(filepath.Join(root, "Roaming"), map[string]string{strings.ToLower(bait): "desktop-passwords"})
+	idx := map[string]string{strings.ToLower(bait): "desktop-passwords"}
+	if hits := RecentToBaits(u, idx); len(hits) != 1 || !paths.Same(hits[0], baitLnk) {
+		t.Fatalf("RecentToBaits = %v", hits)
+	}
+	if _, err := os.Stat(baitLnk); err != nil {
+		t.Fatal("RecentToBaits removed the shortcut")
+	}
+	removed := CleanRecent(u, idx)
 	if len(removed) != 1 {
 		t.Fatalf("removed %v", removed)
 	}
@@ -189,7 +195,8 @@ func TestMetamaskFollowsHostBrowser(t *testing.T) {
 // When a real app moves into a decoy's folder and saves its own data over our
 // fake files, retiring the decoy must not delete that data.
 func TestRemoveKeepsFilesTheRealAppRewrote(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "Telegram Desktop")
+	top := t.TempDir()
+	dir := filepath.Join(top, "Telegram Desktop")
 	os.MkdirAll(filepath.Join(dir, "tdata"), 0o755)
 	ours := filepath.Join(dir, "tdata", "D877F783D5D3EF8Cs")
 	theirs := filepath.Join(dir, "tdata", "key_datas")
@@ -205,7 +212,7 @@ func TestRemoveKeepsFilesTheRealAppRewrote(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	os.WriteFile(theirs, []byte("TDF$the user's real logged-in session"), 0o644)
 
-	Remove(bs)
+	Remove(bs, config.UserInfo{Profile: top})
 	if _, err := os.Stat(ours); !os.IsNotExist(err) {
 		t.Error("untouched decoy file should be deleted")
 	}
@@ -246,7 +253,8 @@ func TestRetireTakesDependentsWithIt(t *testing.T) {
 // A real app that moved into a decoy's folder keeps its files, including its
 // own database LOCK file, when the decoy is removed.
 func TestRemoveKeepsTheRealAppsLockFile(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "discord", "Local Storage", "leveldb")
+	top := t.TempDir()
+	dir := filepath.Join(top, "discord", "Local Storage", "leveldb")
 	os.MkdirAll(dir, 0o755)
 	ours := filepath.Join(dir, "000005.ldb")
 	os.WriteFile(ours, []byte("fake"), 0o644)
@@ -256,7 +264,7 @@ func TestRemoveKeepsTheRealAppsLockFile(t *testing.T) {
 	theirLock := filepath.Join(dir, "LOCK") // created by the real Discord, not us
 	os.WriteFile(theirLock, nil, 0o644)
 
-	Remove(bs)
+	Remove(bs, config.UserInfo{Profile: top})
 	if _, err := os.Stat(theirLock); err != nil {
 		t.Fatal("deleted the real app's LOCK file")
 	}

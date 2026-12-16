@@ -9,6 +9,7 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/instant"
 	"github.com/vulnix0x4/a-better-antivirus/internal/provenance"
+	"github.com/vulnix0x4/a-better-antivirus/internal/wintest"
 )
 
 // CI, right after a service restart: find.exe read the Desktop passwords,
@@ -20,6 +21,7 @@ import (
 // read waited for the oplock, the oplock for the decision. find.exe stayed
 // paused for good, the bait went unguarded, and no sweep was ever reported.
 func TestSweepDecidedWhileTheBaitIsHeld(t *testing.T) {
+	wintest.NeedsWindows(t, "oplocks on a bait")
 	e, f := setup("balanced")
 	e.cfg.InstantFreeze = true
 	local := filepath.Join(t.TempDir(), "AppData", "Local")
@@ -40,8 +42,10 @@ func TestSweepDecidedWhileTheBaitIsHeld(t *testing.T) {
 	find := `C:\Windows\System32\find.exe`
 	f.images[300] = find
 	f.sigs[find] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Windows"}
-	if e.DecideInstant(300, desktopBait) || e.DecideInstant(300, discordBait) {
-		t.Fatal("a Windows program reading one or two apps' data is only a warning")
+	// (Your password list and ~/.aws: two baits, but one kind of secret,
+	// your own files: not yet a sweep of kinds.)
+	if e.DecideInstant(300, desktopBait) || e.DecideInstant(300, awsBait) {
+		t.Fatal("a Windows program reading two baits of your own files is only a warning")
 	}
 	if got := e.SweepSuspect(braveLS, []uint32{300}); got != 300 {
 		t.Fatalf("find.exe has read two apps' data: the suspect, got %d", got)

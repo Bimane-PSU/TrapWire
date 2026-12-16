@@ -172,7 +172,9 @@ func KV(rows [][2]string) string {
 	}
 	var b strings.Builder
 	for _, r := range rows {
-		b.WriteString(Dim.Render(fmt.Sprintf("%-*s", w, r[0])) + "  " + r[1] + "\n")
+		// (A value of several lines goes on under itself, not under the key.)
+		v := strings.ReplaceAll(r[1], "\n", "\n"+strings.Repeat(" ", w+2))
+		b.WriteString(Dim.Render(fmt.Sprintf("%-*s", w, r[0])) + "  " + v + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -182,12 +184,15 @@ func Bar(done, total, width int) string {
 	if total <= 0 || width <= 0 {
 		return ""
 	}
-	n := done * width / total
+	n := int(float64(min(max(done, 0), total)) * float64(width) / float64(total))
 	return Good.Render(strings.Repeat("━", n)) + lipgloss.NewStyle().Foreground(Shade).Render(strings.Repeat("━", width-n))
 }
 
 // Rule is a faint horizontal line.
 func Rule(width int) string {
+	if width <= 0 {
+		return ""
+	}
 	return lipgloss.NewStyle().Foreground(Border).Render(strings.Repeat("─", width))
 }
 
@@ -237,19 +242,50 @@ func Until(t time.Time) string {
 	return fmt.Sprintf("%dm left", int(d.Minutes())+1)
 }
 
+// Cuts reports whether long text may be cut to fit the screen: only on a
+// terminal (or a fixed preview width). Output that goes to a file or another
+// program (aba status > out.txt, | findstr) is read later or by a person who
+// pasted it to someone: it's never cut there, every word stays.
+func Cuts() bool { return ForceWidth > 0 || IsTTY() }
+
+// Clip is Truncate for plain text measured in characters (what the
+// commands' own columns use); not cut when Cuts says so.
+func Clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n || n < 2 || !Cuts() {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
+// Cell is s in a column w cells wide: padded when it's shorter, cut when
+// it's longer on a terminal, and whole (the row just runs longer) when the
+// output isn't one.
+func Cell(s string, w int) string {
+	if Cuts() {
+		return lipgloss.NewStyle().Width(w).Render(Truncate(s, w))
+	}
+	if d := w - lipgloss.Width(s); d > 0 {
+		return s + strings.Repeat(" ", d)
+	}
+	return s
+}
+
 // Truncate shortens s to n display cells with an ellipsis. Colour codes in s
-// are kept intact (and closed), so a styled string can be cut too.
+// are kept intact (and closed), so a styled string can be cut too. Nothing
+// is cut when the output isn't a terminal (Cuts).
 func Truncate(s string, n int) string {
-	if n <= 1 || lipgloss.Width(s) <= n {
+	if n <= 1 || lipgloss.Width(s) <= n || !Cuts() {
 		return s
 	}
 	return ansi.Truncate(s, n, "…")
 }
 
-// TruncateMiddle keeps the start and end of a path.
+// TruncateMiddle keeps the start and end of a path (the whole path when
+// the output isn't a terminal: Cuts).
 func TruncateMiddle(s string, n int) string {
 	r := []rune(s)
-	if len(r) <= n || n < 8 {
+	if len(r) <= n || n < 8 || !Cuts() {
 		return s
 	}
 	keep := (n - 1) / 2

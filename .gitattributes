@@ -1,3 +1,4 @@
-# The miner trap's list of mining pools is a release file: the same bytes on
-# every system, so its checksum is the same everywhere.
-internal/minertrap/miner-pools.txt -text
+* text=auto eol=lf
+*.webp binary
+*.png binary
+*.icns binary

@@ -69,14 +69,35 @@ func AccessMaskIsDelete(mask uint32) bool { return mask&accessDelete != 0 }
 // WriteData, AppendData, Execute and DELETE by Everyone". Requires SeSecurityPrivilege (admin). Malware running as
 // the user can neither see nor remove this rule.
 func SetBaitAudit(path string) error {
-	if err := EnablePrivilege(SeSecurityPrivilege); err != nil {
-		return err
-	}
-	everyone, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	sacl, err := baitSACL()
 	if err != nil {
 		return err
 	}
-	sacl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.SACL_SECURITY_INFORMATION|windows.PROTECTED_SACL_SECURITY_INFORMATION, nil, nil, nil, sacl)
+}
+
+// SetBaitAuditHandle is SetBaitAudit on a file opened with
+// ACCESS_SYSTEM_SECURITY (so the rule goes on that very file, whatever its
+// path leads to by now).
+func SetBaitAuditHandle(h windows.Handle) error {
+	sacl, err := baitSACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.SACL_SECURITY_INFORMATION|windows.PROTECTED_SACL_SECURITY_INFORMATION, nil, nil, nil, sacl)
+}
+
+func baitSACL() (*windows.ACL, error) {
+	if err := EnablePrivilege(SeSecurityPrivilege); err != nil {
+		return nil, err
+	}
+	everyone, err := windows.CreateWellKnownSid(windows.WinWorldSid)
+	if err != nil {
+		return nil, err
+	}
+	return windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
 		AccessPermissions: BaitAuditMask,
 		AccessMode:        windows.SET_AUDIT_SUCCESS,
 		Inheritance:       windows.NO_INHERITANCE,
@@ -86,11 +107,6 @@ func SetBaitAudit(path string) error {
 			TrusteeValue: windows.TrusteeValueFromSID(everyone),
 		},
 	}}, nil)
-	if err != nil {
-		return err
-	}
-	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.SACL_SECURITY_INFORMATION|windows.PROTECTED_SACL_SECURITY_INFORMATION, nil, nil, nil, sacl)
 }
 
 // ClearAudit removes all audit entries from the file's SACL.
@@ -104,6 +120,15 @@ func ClearAudit(path string) error {
 		windows.SACL_SECURITY_INFORMATION|windows.UNPROTECTED_SACL_SECURITY_INFORMATION, nil, nil, nil, EmptyACL())
 }
 
+// ClearAuditHandle is ClearAudit on a file opened with ACCESS_SYSTEM_SECURITY.
+func ClearAuditHandle(h windows.Handle) error {
+	if err := EnablePrivilege(SeSecurityPrivilege); err != nil {
+		return err
+	}
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT,
+		windows.SACL_SECURITY_INFORMATION|windows.UNPROTECTED_SACL_SECURITY_INFORMATION, nil, nil, nil, EmptyACL())
+}
+
 // HasBaitAudit reports whether the file's SACL still audits everything in
 // BaitAuditMask (a rule from an older version, without Execute, doesn't count:
 // the health check then re-applies it).
@@ -111,13 +136,29 @@ func HasBaitAudit(path string) (bool, error) {
 	if err := EnablePrivilege(SeSecurityPrivilege); err != nil {
 		return false, err
 	}
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.SACL_SECURITY_INFORMATION)
+	return hasAudit(windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.SACL_SECURITY_INFORMATION))
+}
+
+// HasBaitAuditHandle is HasBaitAudit without another open.
+func HasBaitAuditHandle(h windows.Handle) (bool, error) {
+	return hasAudit(windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.SACL_SECURITY_INFORMATION))
+}
+
+// Only a missing SACL is an empty starting point for an audit update.
+func auditACL(acl *windows.ACL, _ bool, err error) (*windows.ACL, error) {
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return nil, nil
+	}
+	return acl, err
+}
+
+func hasAudit(sd *windows.SECURITY_DESCRIPTOR, err error) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	sacl, _, err := sd.SACL()
+	sacl, err := auditACL(sd.SACL())
 	if err != nil || sacl == nil {
-		return false, nil
+		return false, err
 	}
 	n := aclAceCount(sacl)
 	for i := uint32(0); i < n; i++ {
@@ -178,21 +219,10 @@ func FileSystemAudit() (uint32, error) {
 	return out.Info & (AuditSuccess | AuditFailure), nil
 }
 
-// SetFileSystemAudit sets the "File System" subcategory flags exactly.
+// SetFileSystemAudit sets the "File System" subcategory flags exactly (see
+// SetSubcategoryAudit).
 func SetFileSystemAudit(flags uint32) error {
-	if err := EnablePrivilege(SeSecurityPrivilege); err != nil {
-		return err
-	}
-	info := flags & (AuditSuccess | AuditFailure)
-	if info == 0 {
-		info = auditNone
-	}
-	p := auditPolicyInformation{SubCategory: FileSystemAuditGUID, Info: info}
-	r, _, e := procAuditSetSystemPolicy.Call(uintptr(unsafe.Pointer(&p)), 1)
-	if r == 0 {
-		return fmt.Errorf("AuditSetSystemPolicy: %w", e)
-	}
-	return nil
+	return SetSubcategoryAudit(FileSystemAuditGUID, flags)
 }
 
 // EnsureFileSystemAudit turns on success auditing, preserving failure auditing.

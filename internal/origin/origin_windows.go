@@ -3,8 +3,8 @@ package origin
 import (
 	"io"
 	"os"
-	"strconv"
-	"strings"
+	"syscall"
+	"time"
 )
 
 // Of reads path's Mark of the Web: the Zone.Identifier stream browsers,
@@ -22,29 +22,15 @@ func Of(path string) *Origin {
 	return parseZone(path, string(b))
 }
 
-func parseZone(path, s string) *Origin {
-	zone := -1
-	o := &Origin{File: path}
-	for _, line := range strings.Split(strings.TrimPrefix(s, string(rune(0xfeff))), "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "zoneid":
-			zone, _ = strconv.Atoi(strings.TrimSpace(v))
-		case "hosturl":
-			if v = clean(v); useful(v) {
-				o.URL = v
-			}
-		case "referrerurl":
-			if v = clean(v); useful(v) {
-				o.Referrer = v
-			}
-		}
+// Born is when the file was made on this PC (its creation time; zero: not
+// known). The engine reads it through package safefile instead.
+func Born(path string) time.Time {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return time.Time{}
 	}
-	if zone < 3 {
-		return nil
+	if d, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok && d.CreationTime.Nanoseconds() > 0 {
+		return time.Unix(0, d.CreationTime.Nanoseconds())
 	}
-	return o
+	return time.Time{}
 }

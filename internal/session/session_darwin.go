@@ -25,25 +25,37 @@ func LaunchInActiveSessions(exe string, args ...string) (int, error) {
 // alert files themselves are for administrators only, and a command line can
 // be read by anything running as the same user.
 func LaunchWithInput(exe string, input []byte, args ...string) (int, error) {
+	p, err := LaunchPopup(exe, input, args...)
+	return len(p), err
+}
+
+// LaunchPopup is LaunchWithInput for a popup: a program that waits for the
+// person (see Popup).
+func LaunchPopup(exe string, input []byte, args ...string) ([]*Popup, error) {
+	return popupAtConsole(0, exe, input, args...)
+}
+
+func popupAtConsole(expected uint32, exe string, input []byte, args ...string) ([]*Popup, error) {
 	fi, err := os.Stat("/dev/console")
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || st.Uid == 0 {
-		return 0, nil // the login window: nobody is logged in at the screen
+	if !ok || st.Uid == 0 || (expected != 0 && expected != st.Uid) {
+		return nil, nil // the login window: nobody is logged in at the screen
 	}
 	if os.Geteuid() != 0 {
-		return 0, errors.New("only the service (root) launches into someone's session")
+		return nil, errors.New("only the service (root) launches into someone's session")
 	}
 	uid := strconv.FormatUint(uint64(st.Uid), 10)
 	cmd := exec.Command("/bin/launchctl", append([]string{"asuser", uid, "/usr/bin/sudo", "-u", "#" + uid, "-H", "--", exe}, args...)...)
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Dir = "/"
+	// A process group of its own (it leads a new session): End ends the
+	// whole chain (launchctl, sudo, the popup and its dialog) at once.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	go cmd.Wait()
-	return 1, nil
+	return []*Popup{watchPopup(st.Uid, cmd)}, nil
 }

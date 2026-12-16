@@ -1,75 +1,126 @@
 // Package update finds, verifies and installs new ABA releases.
 //
-// Trust chain: a release's SHA256SUMS.txt must carry a valid ed25519
-// signature (SHA256SUMS.txt.sig) from the release key whose public half is
-// compiled into this binary. Only then is the exe's SHA-256 checked against
-// the signed list. A compromised download host, a swapped release asset or a
-// TLS-intercepting proxy can't get code installed without the private key.
+// Releases come from ABA's update site, https://update.abetterantivirus.com
+// (Host), and from nowhere else (docs/update-site.md). The site isn't
+// trusted, only the release key:
+//
+//   - which version is the newest comes from a manifest per channel
+//     (/stable/latest.json, /beta/latest.json) that must carry a valid
+//     ed25519 signature from the release key (manifest.go);
+//   - a release's files are in /releases/<version>/, with its checksum lists
+//     (SHA256SUMS.txt, and -linux / -macos), each of which must carry a valid
+//     signature from the release key too (SHA256SUMS*.txt.sig). Only then is a
+//     file's SHA-256 checked against the signed list.
+//
+// The public halves of the release keys are compiled into this binary
+// (PublicKey, NextKeys). A compromised site, a swapped file or a
+// TLS-intercepting proxy can't get code installed without a private key,
+// and no version older than the running one is ever installed.
 package update
 
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/vulnix0x4/a-better-antivirus/internal/minertrap"
+	"github.com/vulnix0x4/a-better-antivirus/internal/baits"
+	"github.com/vulnix0x4/a-better-antivirus/internal/install"
+	"github.com/vulnix0x4/a-better-antivirus/internal/plainerr"
 )
 
 const (
-	Repo      = "vulnix0x4/a-better-antivirus"
+	// Host is the update site: the only place ABA takes releases from.
+	Host      = "update.abetterantivirus.com"
 	userAgent = "aba-updater"
 	maxExe    = 200 << 20
 	maxSmall  = 1 << 20
 )
 
+// site is where the update site is reached. It is always https://Host:
+// only this package's own tests point it at a stand-in server (nothing in a
+// built ABA can change it: no setting, flag or environment variable).
+var site = "https://" + Host
+
 // PublicKey verifies release signatures (base64 ed25519). The private half
-// signs SHA256SUMS.txt in the release workflow.
+// signs each release's checksum lists and the channel manifests.
 var PublicKey = "VLEZ7MWwcu4LFSYPzA71J9M0WWbqQryOGki0GSvuihU="
 
-// ReleasesAPI is where GitHub lists the releases, and API the newest
-// published one (both overridable in tests).
-var (
-	ReleasesAPI = "https://api.github.com/repos/" + Repo + "/releases"
-	API         = ReleasesAPI + "/latest"
-)
-
-var client = &http.Client{Timeout: 5 * time.Minute}
-
-type Asset struct {
-	Name string `json:"name"`
-	URL  string `json:"browser_download_url"`
-	Size int64  `json:"size"`
+// NextKeys are release keys accepted besides PublicKey: the public halves of
+// keys made ahead of time and kept offline, so that ABA can move to one of
+// them if PublicKey is lost or stolen. A version that ships with a next key
+// already trusts releases signed by it; the release that rotates makes that
+// key PublicKey and puts the old one in RevokedKeys (docs/release-security.md).
+// The first, the backup key, was made 2026-12-02 and is kept by the
+// maintainer, never on GitHub; since 2026-12-05 it signs the releases built
+// on the maintainer's own machine (docs/update-site.md). The second, the
+// spare, was made 2026-12-05 and is kept offline, unused, for when the
+// backup key has to go too.
+var NextKeys = []string{
+	"SC7IC0R0KPMKpJ3WN8sxEIO1RnQYPUrJAtif/8SvdTE=", // the backup key: signs releases from the update site (v0.12.2 on)
+	"ul/gh0qnU2YnidyWEM1Z9uVRjeFMdLs5AUgfKAefmg0=", // the spare: offline, never used yet (added in v0.12.2)
 }
 
-type Release struct {
-	Tag        string  `json:"tag_name"`
-	Draft      bool    `json:"draft"`
-	Prerelease bool    `json:"prerelease"`
-	HTMLURL    string  `json:"html_url"`
-	Assets     []Asset `json:"assets"`
-}
+// RevokedKeys are release keys that must never be accepted again, even if
+// they're still listed above (a key that leaked). base64, like PublicKey.
+var RevokedKeys []string
 
-func (r *Release) asset(name string) (Asset, bool) {
-	for _, a := range r.Assets {
-		if a.Name == name {
-			return a, true
-		}
+// TrustedKeys is every release key a signature may come from: PublicKey and
+// NextKeys, minus RevokedKeys and anything that isn't a well-formed ed25519
+// public key.
+func TrustedKeys() []ed25519.PublicKey {
+	revoked := map[string]bool{}
+	for _, k := range RevokedKeys {
+		revoked[strings.TrimSpace(k)] = true
 	}
-	return Asset{}, false
+	var out []ed25519.PublicKey
+	seen := map[string]bool{}
+	for _, k := range append([]string{PublicKey}, NextKeys...) {
+		k = strings.TrimSpace(k)
+		if k == "" || revoked[k] || seen[k] {
+			continue
+		}
+		b, err := base64.StdEncoding.DecodeString(k)
+		if err != nil || len(b) != ed25519.PublicKeySize {
+			continue
+		}
+		seen[k] = true
+		out = append(out, ed25519.PublicKey(b))
+	}
+	return out
+}
+
+// Release is one published version, as a signed channel manifest describes
+// it (ReadManifest), or just its version (published).
+type Release struct {
+	Tag       string    // vX.Y.Z or vX.Y.Z-beta.N
+	Published time.Time // when it was published (display only)
+	Notes     string    // what's new, in a few lines (display only)
+	// Lists is the SHA-256 of each checksum list of the release, from the
+	// signed manifest (nil for a release looked up by its version alone).
+	Lists map[string]string
+}
+
+// ReleaseURL is the folder on the update site that holds a release's
+// files: https://update.abetterantivirus.com/releases/v1.2.3/.
+func ReleaseURL(tag string) string { return "https://" + Host + "/releases/" + tag + "/" }
+
+// fileURL is where one of r's files is fetched from.
+func (r *Release) fileURL(name string) string {
+	return site + "/releases/" + url.PathEscape(r.Tag) + "/" + url.PathEscape(name)
 }
 
 // AssetName is the release file for this PC's operating system and
@@ -82,231 +133,316 @@ func AssetName(tag string) string {
 	return name
 }
 
-// Latest asks GitHub for the newest published release.
-func Latest(ctx context.Context) (*Release, error) {
-	b, err := get(ctx, API, maxSmall)
-	if err != nil {
-		return nil, fmt.Errorf("check for updates: %w", err)
+// AppAssetName is the desktop app's release file for this PC
+// (aba-app_v1.2.3_windows_amd64.exe, aba-app_v1.2.3_linux_arm64), or ""
+// where there is no app.
+func AppAssetName(tag string) string {
+	if !hasApp {
+		return ""
 	}
-	var r Release
-	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, fmt.Errorf("check for updates: %w", err)
+	name := fmt.Sprintf("aba-app_%s_%s_%s", tag, runtime.GOOS, runtime.GOARCH)
+	if runtime.GOOS == "windows" {
+		name += ".exe"
 	}
-	if r.Tag == "" {
-		return nil, errors.New("check for updates: no release found")
-	}
-	return &r, nil
+	return name
 }
 
-// Newer reports whether release tag is newer than the running version.
-// Dev/CI builds and anything that isn't plain vX.Y.Z never update.
+// AppBeside is where Download puts the desktop app that goes with the
+// downloaded exe: Apply installs them together.
+func AppBeside(exe string) string { return strings.TrimSuffix(exe, ".exe") + ".app.exe" }
+
+// Newer reports whether release tag is newer than the running version
+// (ParseVersion: vX.Y.Z or vX.Y.Z-beta.N, a beta before its release).
+// Dev/CI builds and anything else never update.
 func Newer(current, tag string) bool {
-	c, ok1 := parse(current)
-	t, ok2 := parse(tag)
-	if !ok1 || !ok2 {
-		return false
-	}
-	for i := 0; i < 3; i++ {
-		if t[i] != c[i] {
-			return t[i] > c[i]
-		}
-	}
-	return false
+	c, ok1 := ParseVersion(current)
+	t, ok2 := ParseVersion(tag)
+	return ok1 && ok2 && t.Compare(c) > 0
 }
 
-// Updatable reports whether this build can update itself at all.
-func Updatable(current string) bool { _, ok := parse(current); return ok }
-
-func parse(v string) ([3]int, bool) {
-	var out [3]int
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, false
-	}
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
-}
+// Updatable reports whether this build can update itself at all: a
+// release or a beta.
+func Updatable(current string) bool { _, ok := ParseVersion(current); return ok }
 
 // Download fetches the release exe for this PC into dir, after verifying the
 // signed checksum list. It returns the path of the verified file. The
-// release's list of mining pools (minertrap.PoolsFileName), where this
-// system's checksum list has one, comes with it, as checked as the exe, to
-// PoolsBeside(the exe's path): Apply installs the two together.
-func Download(ctx context.Context, r *Release, dir string) (string, error) {
-	if r.Draft || r.Prerelease {
-		return "", errors.New("refusing a draft or pre-release")
+// release's other verified files come with it: its bait places
+// (baits.PlacesFileName), to PlacesBeside, and the desktop app
+// (AppAssetName), to AppBeside, unless it was left out of this install on
+// purpose: Apply installs them together.
+//
+// channel is the PC's update channel: Find chose r for it, and Download
+// checks again (a beta only on the beta channel).
+func Download(ctx context.Context, r *Release, dir, channel string) (string, error) {
+	if err := Allowed(channel, r); err != nil {
+		return "", err
 	}
 	name := AssetName(r.Tag)
-	if _, ok := r.asset(name); !ok {
-		return "", fmt.Errorf("release %s has no %s", r.Tag, name)
-	}
 	sums, err := signedSums(ctx, r)
 	if err != nil {
 		return "", err
+	}
+	if _, ok := sums[name]; !ok {
+		return "", plainerr.Wrap(plainerr.UpdateVerify, fmt.Errorf("release %s has no %s", r.Tag, name))
 	}
 	body, err := fetchListed(ctx, r, sums, name, maxExe)
 	if err != nil {
 		return "", err
 	}
-	var pools []byte
-	if _, err := lookup(sums, minertrap.PoolsFileName); err == nil { // a release with the list
-		if pools, err = fetchListed(ctx, r, sums, minertrap.PoolsFileName, maxSmall); err != nil {
+	var places, app []byte
+	if _, ok := sums[baits.PlacesFileName]; ok { // a release with the bait places
+		if places, err = fetchListed(ctx, r, sums, baits.PlacesFileName, maxSmall); err != nil {
 			return "", err
+		}
+	}
+	if appName := AppAssetName(r.Tag); appName != "" && appWanted() {
+		if _, ok := sums[appName]; ok { // a release with the app
+			if app, err = fetchListed(ctx, r, sums, appName, maxExe); err != nil {
+				return "", err
+			}
 		}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	out := filepath.Join(dir, "aba-"+r.Tag+".exe")
-	if err := writeFile(out, body, 0o755); err != nil {
-		return "", err
-	}
-	os.Remove(PoolsBeside(out))
-	if pools != nil {
-		if err := writeFile(PoolsBeside(out), pools, 0o644); err != nil {
+	// Clear absent companions explicitly. Apply discovers them by name,
+	// so a leftover from an earlier attempt must never count as verified.
+	for _, file := range []struct {
+		path string
+		data []byte
+	}{
+		{PlacesBeside(out), places},
+		{AppBeside(out), app},
+	} {
+		if file.data == nil {
+			if err := os.Remove(file.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+		} else if file.path == AppBeside(out) {
+			if err := writeFile(file.path, file.data, 0o755); err != nil {
+				return "", err
+			}
+		} else if err := install.WriteList(file.path, file.data); err != nil {
 			return "", err
 		}
+	}
+	// Publish the program only once all its companions are ready.
+	if err := writeFile(out, body, 0o755); err != nil {
+		return "", err
 	}
 	return out, nil
 }
 
-// PoolsBeside is where Download puts the list of mining pools that goes with
-// the downloaded exe.
-func PoolsBeside(exe string) string { return strings.TrimSuffix(exe, ".exe") + ".pools.txt" }
+// PlacesBeside is where Download puts the bait places that go with the
+// downloaded exe.
+func PlacesBeside(exe string) string { return strings.TrimSuffix(exe, ".exe") + ".places.txt" }
 
-// Pools fetches the list of mining pools of release tag (the one this
-// program came with), checked against the release's signed checksum list. It
-// is how an install that doesn't have the file gets it: one updated by a
-// version that had the list built in, or set up from the bare exe.
-func Pools(ctx context.Context, tag string) ([]byte, error) {
+// Places fetches the bait places of release tag (the one this program came
+// with), checked against the release's signed checksum list: how an install
+// that doesn't have them gets them (updated by a version from before the
+// file, or a broken install).
+func Places(ctx context.Context, tag string) ([]byte, error) {
+	r, sums, err := published(ctx, tag)
+	if err != nil {
+		return nil, err
+	}
+	return fetchListed(ctx, r, sums, baits.PlacesFileName, maxSmall)
+}
+
+// published is release tag (the running version's own) and its signed
+// checksum list for this system, looked up by the version alone.
+func published(ctx context.Context, tag string) (*Release, checksums, error) {
 	if !Updatable(tag) {
-		return nil, fmt.Errorf("%s is not a published version", tag)
+		return nil, nil, fmt.Errorf("%s is not a published version", tag)
 	}
-	b, err := get(ctx, ReleasesAPI+"/tags/"+url.PathEscape(tag), maxSmall)
+	r := &Release{Tag: tag}
+	sums, err := signedSums(ctx, r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var r Release
-	if err := json.Unmarshal(b, &r); err != nil {
-		return nil, err
-	}
-	if r.Tag != tag || r.Draft || r.Prerelease {
-		return nil, fmt.Errorf("no published release %s", tag)
-	}
-	sums, err := signedSums(ctx, &r)
-	if err != nil {
-		return nil, err
-	}
-	return fetchListed(ctx, &r, sums, minertrap.PoolsFileName, maxSmall)
+	return r, sums, nil
 }
 
 // signedSums fetches the release's checksum list for this system, and
-// returns it only if its signature is the release key's.
-func signedSums(ctx context.Context, r *Release) ([]byte, error) {
-	sumsA, ok1 := r.asset(sumsName)
-	sigA, ok2 := r.asset(sumsName + ".sig")
-	if !ok1 || !ok2 {
-		return nil, fmt.Errorf("release %s is not signed (no %s.sig)", r.Tag, sumsName)
+// returns it only if its signature is a release key's (and, for a release
+// from a manifest, it's the very list the signed manifest names).
+func signedSums(ctx context.Context, r *Release) (checksums, error) {
+	if _, ok := ParseVersion(r.Tag); !ok {
+		return nil, fmt.Errorf("refusing %q: not a release version", r.Tag)
 	}
-	sums, err := get(ctx, sumsA.URL, maxSmall)
-	if err != nil {
-		return nil, err
+	if r.Lists != nil {
+		if _, ok := r.Lists[sumsName]; !ok {
+			return nil, fmt.Errorf("release %s has no files for this system (no %s)", r.Tag, sumsName)
+		}
 	}
-	sig, err := get(ctx, sigA.URL, maxSmall)
+	sums, err := get(ctx, r.fileURL(sumsName), maxSmall)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("release %s: %w", r.Tag, err)
+	}
+	sig, err := get(ctx, r.fileURL(sumsName+".sig"), maxSmall)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, plainerr.Wrap(plainerr.UpdateVerify, fmt.Errorf("release %s is not signed (no accessible %s.sig): %w", r.Tag, sumsName, err))
+		}
+		return nil, fmt.Errorf("downloading %s.sig for %s: %w", sumsName, r.Tag, err)
 	}
 	if err := VerifySignature(sums, sig); err != nil {
-		return nil, err
+		return nil, plainerr.Wrap(plainerr.UpdateVerify, err)
 	}
-	return sums, nil
+	if want, ok := r.Lists[sumsName]; ok && !hashIs(sums, want) {
+		return nil, plainerr.Wrap(plainerr.UpdateVerify, fmt.Errorf("%s isn't the one the signed manifest names: not installing", sumsName))
+	}
+	entries, err := parseSums(sums)
+	if err != nil {
+		return nil, plainerr.Wrap(plainerr.UpdateVerify, err)
+	}
+	return entries, nil
 }
 
 // fetchListed downloads one of the release's files and returns it only if
 // its hash is the one in the signed list.
-func fetchListed(ctx context.Context, r *Release, sums []byte, name string, limit int64) ([]byte, error) {
-	want, err := lookup(sums, name)
-	if err != nil {
-		return nil, err
-	}
-	a, ok := r.asset(name)
+func fetchListed(ctx context.Context, r *Release, sums checksums, name string, limit int64) ([]byte, error) {
+	want, ok := sums[name]
 	if !ok {
-		return nil, fmt.Errorf("release %s has no %s", r.Tag, name)
+		return nil, fmt.Errorf("%s is not in the signed checksum list", name)
 	}
-	body, err := get(ctx, a.URL, limit)
+	body, err := get(ctx, r.fileURL(name), limit)
 	if err != nil {
 		return nil, err
 	}
-	got := sha256.Sum256(body)
-	if !strings.EqualFold(hex.EncodeToString(got[:]), want) {
-		return nil, fmt.Errorf("%s: checksum mismatch, not installing", name)
+	if !hashIs(body, want) {
+		return nil, plainerr.Wrap(plainerr.UpdateVerify, fmt.Errorf("%s: checksum mismatch, not installing", name))
 	}
 	return body, nil
+}
+
+// hashIs reports whether b's SHA-256 is want (hex, any case).
+func hashIs(b []byte, want string) bool {
+	got := sha256.Sum256(b)
+	return strings.EqualFold(hex.EncodeToString(got[:]), want)
 }
 
 // writeFile writes b to path all at once: a reader sees the old file or the
 // new one, never half of it.
 func writeFile(path string, b []byte, mode os.FileMode) error {
-	tmp := path + ".part"
+	tmp := path + ".part-" + rand.Text()
+	defer os.Remove(tmp)
 	if err := os.WriteFile(tmp, b, mode); err != nil {
 		return err
 	}
-	os.Remove(path)
-	return os.Rename(tmp, path)
+	if err := install.CheckWritten(tmp, int64(len(b))); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	// An antivirus that flags it takes it away (or empties it) right after.
+	return install.CheckWritten(path, int64(len(b)))
 }
 
-// VerifySignature checks sig (base64 ed25519, optional trailing newline) over msg.
+// VerifySignature checks sig (base64 ed25519, optional trailing newline)
+// over msg, against every trusted release key (TrustedKeys).
 func VerifySignature(msg, sig []byte) error {
-	pub, err := base64.StdEncoding.DecodeString(PublicKey)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
+	keys := TrustedKeys()
+	if len(keys) == 0 {
 		return errors.New("bad built-in release key")
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
 	if err != nil || len(raw) != ed25519.SignatureSize {
 		return errors.New("release signature is malformed")
 	}
-	if !ed25519.Verify(ed25519.PublicKey(pub), msg, raw) {
-		return errors.New("release signature is INVALID: not installing")
-	}
-	return nil
-}
-
-// lookup finds name's hash in a sha256sum-style list ("<hex>  <name>").
-func lookup(sums []byte, name string) (string, error) {
-	for _, line := range strings.Split(string(sums), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name && len(f[0]) == 64 {
-			return strings.ToLower(f[0]), nil
+	for _, pub := range keys {
+		if ed25519.Verify(pub, msg, raw) {
+			return nil
 		}
 	}
-	return "", fmt.Errorf("%s is not in the signed checksum list", name)
+	return errors.New("release signature is INVALID: not installing")
+}
+
+type checksums map[string]string
+
+// Validate the whole list before looking up even an optional file. A bad
+// entry must not be mistaken for an absent file or shadow another entry.
+func parseSums(sums []byte) (checksums, error) {
+	out := checksums{}
+	for _, line := range strings.Split(string(sums), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if len(f) != 2 || len(f[0]) != 64 || strings.Trim(f[0], "0123456789abcdefABCDEF") != "" {
+			return nil, fmt.Errorf("invalid checksum line %q", line)
+		}
+		name := strings.TrimPrefix(f[1], "*")
+		if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+			return nil, fmt.Errorf("invalid checksum file name %q", name)
+		}
+		if _, ok := out[name]; ok {
+			return nil, fmt.Errorf("duplicate checksum for %q", name)
+		}
+		out[name] = strings.ToLower(f[0])
+	}
+	if len(out) == 0 {
+		return nil, errors.New("checksum list contains no files")
+	}
+	return out, nil
+}
+
+// onSite reports whether u is on the update site: https, the site's host
+// exactly (and port, for a test's stand-in), nothing else.
+func onSite(u *url.URL) bool {
+	s, err := url.Parse(site)
+	return err == nil && u.Scheme == "https" && u.User == nil && u.Host != "" && strings.EqualFold(u.Host, s.Host)
+}
+
+// transport is what requests go through (nil: Go's default). Only this
+// package's tests change it, to trust a stand-in server's certificate.
+var transport http.RoundTripper
+
+// client fetches from the update site, and follows a redirect only to
+// another page of the update site itself (a few at most): the site can't
+// send ABA anywhere else.
+func client(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if !onSite(req.URL) {
+				return fmt.Errorf("refusing a redirect off the update site, to %q", req.URL.Redacted())
+			}
+			return nil
+		},
+	}
 }
 
 func get(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || !trustedHost(u.Host) {
-		return nil, fmt.Errorf("refusing to download from %q", rawURL)
+	if err != nil || !onSite(u) {
+		return nil, fmt.Errorf("refusing to download from %q: updates come only from https://%s", rawURL, Host)
+	}
+	timeout := time.Minute
+	if limit > maxSmall {
+		timeout = 5 * time.Minute
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "application/vnd.github+json, application/octet-stream")
-	resp, err := client.Do(req)
+	resp, err := client(timeout).Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", u.Path, resp.StatusCode)
+		return nil, &httpError{u.Path, resp.StatusCode}
+	}
+	if resp.ContentLength > limit {
+		return nil, fmt.Errorf("%s: response too large", u.Path)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -318,17 +454,16 @@ func get(ctx context.Context, rawURL string, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-// TrustedHosts are where release metadata and assets may come from. GitHub
-// redirects asset downloads to its CDN; the http client follows redirects,
-// and the signature check is what actually decides trust.
-var TrustedHosts = []string{"api.github.com", "github.com"}
+// httpError is an answer other than 200 OK.
+type httpError struct {
+	path string
+	code int
+}
 
-func trustedHost(h string) bool {
-	h = strings.ToLower(h)
-	for _, t := range TrustedHosts {
-		if h == t {
-			return true
-		}
-	}
-	return false
+func (e *httpError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.path, e.code) }
+
+// Is: a file the site doesn't have (a bucket answers 403 or 404 for one)
+// is fs.ErrNotExist.
+func (e *httpError) Is(target error) bool {
+	return target == fs.ErrNotExist && (e.code == http.StatusNotFound || e.code == http.StatusForbidden)
 }

@@ -45,7 +45,7 @@ func Browser(pid uint32, image string) (*BrowserInstance, error) {
 		cmd, _ = CommandLine(main.PID)
 	}
 	b := &BrowserInstance{Main: main.PID, MainCreate: main.CreateTime, Image: image, CommandLine: cmd,
-		PIDs: Tree(snap, main.PID), Flags: BrowserFlags(cmd)}
+		PIDs: Tree(snap, main.PID), Flags: append(BrowserFlags(cmd), BrowserEnvFlags(Environ(main.PID))...)}
 
 	// What started it: the first ancestor that isn't this browser (one that
 	// restarted itself to update is the same browser).
@@ -91,6 +91,7 @@ func parentOf(snap map[uint32]Entry, p Entry) (Entry, bool) {
 const (
 	pebProcessParameters = 0x20
 	uppFlags             = 0x08
+	uppStandardInput     = 0x20
 	uppWindowFlags       = 0xA4
 	uppShowWindow        = 0xA8
 	uppDesktopInfo       = 0xC0
@@ -106,6 +107,9 @@ type StartupWindow struct {
 	UseShowWindow bool   // STARTF_USESHOWWINDOW was set
 	ShowWindow    uint16 // the SW_ command, when it was
 	Desktop       string // station\desktop it was started on ("" = its parent's)
+	// StandardInput is the handle (in its own handle table) it reads its
+	// standard input from, 0 if none (see ShellInputOf).
+	StandardInput uintptr
 }
 
 // StartupWindowOf reads how pid was told to show itself (see StartupWindow).
@@ -134,6 +138,7 @@ func StartupWindowOf(pid uint32) (StartupWindow, error) {
 	}
 	sw.UseShowWindow = le32(buf, uppWindowFlags)&startfUseShowWindow != 0
 	sw.ShowWindow = uint16(le32(buf, uppShowWindow))
+	sw.StandardInput = uintptr(le64(buf, uppStandardInput))
 	length := int(*(*uint16)(unsafe.Pointer(&buf[uppDesktopInfo])))
 	ptr := uintptr(le64(buf, uppDesktopInfo+8))
 	if length > 0 && length <= 512 && ptr != 0 {
@@ -179,4 +184,43 @@ func startedHidden(pid uint32) []string {
 		return nil
 	}
 	return HiddenStart(sw)
+}
+
+// uppCurrentDirectory is RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath
+// (a UNICODE_STRING; x64 / arm64 layout).
+const uppCurrentDirectory = 0x38
+
+// Cwd is process pid's current folder ("" if it can't be read).
+func Cwd(pid uint32) string {
+	h, err := open(pid, windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	var pbi windows.PROCESS_BASIC_INFORMATION
+	var n uint32
+	if windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), &n) != nil {
+		return ""
+	}
+	var params uintptr
+	if readMem(h, uintptr(unsafe.Pointer(pbi.PebBaseAddress))+pebProcessParameters, unsafe.Pointer(&params), unsafe.Sizeof(params)) != nil || params == 0 {
+		return ""
+	}
+	buf := make([]byte, uppSize)
+	if readMem(h, params, unsafe.Pointer(&buf[0]), uintptr(len(buf))) != nil {
+		return ""
+	}
+	length := int(*(*uint16)(unsafe.Pointer(&buf[uppCurrentDirectory])))
+	ptr := uintptr(le64(buf, uppCurrentDirectory+8))
+	if length <= 0 || length > 2*32767 || ptr == 0 {
+		return ""
+	}
+	if le32(buf, uppFlags)&uppNormalized == 0 {
+		ptr += params
+	}
+	s := make([]uint16, length/2)
+	if readMem(h, ptr, unsafe.Pointer(&s[0]), uintptr(length)) != nil {
+		return ""
+	}
+	return windows.UTF16ToString(s)
 }

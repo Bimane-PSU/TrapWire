@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -29,11 +30,14 @@ import (
 
 // testReader is the running fake stealer.
 type testReader struct {
-	Path string
-	PID  uint32
-	As   string // how it was started
-	proc windows.Handle
-	lock windows.Handle // keeps the file from being touched while it runs
+	Path   string
+	PID    uint32
+	As     string         // how it was started
+	exe    string         // Path as it really is (no junction on the way): what's started
+	thread windows.Handle // suspended until the service knows the reader
+	gated  bool
+	proc   windows.Handle
+	lock   windows.Handle // keeps the file from being touched while it runs
 }
 
 // startTestReader writes a copy of this program (self) into Temp and starts
@@ -44,38 +48,81 @@ func startTestReader(self []byte, target string) (*testReader, error) {
 
 // startTestCopy writes a copy of this program (self) into Temp and starts it
 // with args: a harmless stand-in for malware, for the safe tests.
+// startTestCopyEnv is startTestCopy (env: Windows' fakes need none).
+func startTestCopyEnv(self []byte, env []string, args ...string) (*testReader, error) {
+	return startTestCopy(self, args...)
+}
+
 func startTestCopy(self []byte, args ...string) (*testReader, error) {
+	return launchCopy(self, "", false, args...)
+}
+
+func launchCopy(self []byte, sid string, gated bool, args ...string) (*testReader, error) {
 	name := make([]byte, 8)
 	if _, err := rand.Read(name); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(os.TempDir(), "aba-test-"+hex.EncodeToString(name)+".exe")
+	dir := os.TempDir()
+	var security *windows.SecurityAttributes
+	if sid != "" {
+		// SYSTEM's private temp is inaccessible to the desktop token. Use
+		// the machine temp and grant this person read/execute only.
+		root, err := windows.GetSystemWindowsDirectory()
+		if err != nil {
+			return nil, err
+		}
+		dir = filepath.Join(root, "Temp")
+		user, err := windows.StringToSid(sid)
+		if err != nil {
+			return nil, err
+		}
+		sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;GRGX;;;" + user.String() + ")")
+		if err != nil {
+			return nil, err
+		}
+		security = &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	}
+	path := filepath.Join(dir, "aba-test-"+hex.EncodeToString(name)+".exe")
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
 	// CREATE_NEW: fails if anything is already there.
-	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE|windows.DELETE, 0, security, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", path, err)
 	}
+	var made windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &made); err != nil {
+		deleteByHandle(h)
+		windows.CloseHandle(h)
+		return nil, err
+	}
 	f := os.NewFile(uintptr(h), path)
 	if _, err := f.Write(self); err != nil {
+		deleteByHandle(h)
 		f.Close()
-		os.Remove(path)
 		return nil, err
 	}
 	f.Close()
-
 	// Reopen for reading, sharing only reads: from here until this handle is
-	// closed the file can't be written, renamed or deleted. Then make sure it
-	// still is what was written (it was closed for a moment in between).
-	lock, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	// closed the file can't be written, renamed or deleted (nor the folders
+	// it's in renamed). It must be the very file just made (it was closed
+	// for a moment in between: Temp could have been swapped for a junction
+	// meanwhile), with what was written in it. Nothing is ever done to it
+	// by its name again: it's started by its real path (no junction on the
+	// way) and deleted through this handle.
+	lock, err := windows.CreateFile(p, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		os.Remove(path)
 		return nil, fmt.Errorf("reopen %s: %w", path, err)
 	}
-	r := &testReader{Path: path, lock: lock}
+	var again windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(lock, &again); err != nil || again.VolumeSerialNumber != made.VolumeSerialNumber ||
+		again.FileIndexHigh != made.FileIndexHigh || again.FileIndexLow != made.FileIndexLow || again.NumberOfLinks != 1 {
+		windows.CloseHandle(lock) // (not deleted: it isn't the file ABA made)
+		return nil, fmt.Errorf("%s was replaced by another program before it could be started: not running it", path)
+	}
+	r := &testReader{Path: path, lock: lock, gated: gated}
 	check := os.NewFile(uintptr(dupHandle(lock)), path)
 	got, err := io.ReadAll(io.LimitReader(check, int64(len(self))+1))
 	check.Close()
@@ -83,10 +130,22 @@ func startTestCopy(self []byte, args ...string) (*testReader, error) {
 		r.Close()
 		return nil, fmt.Errorf("%s was changed by another program before it could be started: not running it", path)
 	}
-
+	real, err := finalPath(lock)
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	r.exe = real
 	cmdline := syscall.EscapeArg(path)
 	for _, a := range args {
 		cmdline += " " + syscall.EscapeArg(a)
+	}
+	if sid != "" {
+		if err := r.startAsProtectedUser(sid, cmdline); err != nil {
+			r.Close()
+			return nil, err
+		}
+		return r, nil
 	}
 	// Without admin rights, the way a real stealer runs: with the desktop's
 	// own token where there is a desktop, else with this one's filtered down.
@@ -228,7 +287,11 @@ func desktopToken() (windows.Token, error) {
 }
 
 func (r *testReader) started(pi *windows.ProcessInformation, how string) error {
-	windows.CloseHandle(pi.Thread)
+	if r.gated {
+		r.thread = pi.Thread
+	} else {
+		windows.CloseHandle(pi.Thread)
+	}
 	r.proc, r.PID, r.As = pi.Process, pi.ProcessId, how
 	return nil
 }
@@ -239,12 +302,12 @@ func (r *testReader) startAsDesktop(cmdline string) error {
 		return err
 	}
 	defer tok.Close()
-	app, _ := windows.UTF16PtrFromString(r.Path)
+	app, _ := windows.UTF16PtrFromString(r.exe)
 	cmd, _ := windows.UTF16PtrFromString(cmdline)
 	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
 	var pi windows.ProcessInformation
 	if ok, _, e := procCreateProcessWithTokenW.Call(uintptr(tok), 0, uintptr(unsafe.Pointer(app)), uintptr(unsafe.Pointer(cmd)),
-		windows.CREATE_NO_WINDOW, 0, 0, uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&pi))); ok == 0 {
+		uintptr(r.creationFlags()), 0, 0, uintptr(unsafe.Pointer(&si)), uintptr(unsafe.Pointer(&pi))); ok == 0 {
 		return fmt.Errorf("with the desktop's token: %w", e)
 	}
 	return r.started(&pi, "with the desktop's token")
@@ -256,29 +319,35 @@ func (r *testReader) startFiltered(cmdline string) error {
 		return err
 	}
 	defer tok.Close()
-	app, _ := windows.UTF16PtrFromString(r.Path)
+	app, _ := windows.UTF16PtrFromString(r.exe)
 	cmd, _ := windows.UTF16PtrFromString(cmdline)
 	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcessAsUser(tok, app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
+	if err := windows.CreateProcessAsUser(tok, app, cmd, nil, nil, false, r.creationFlags(), nil, nil, &si, &pi); err != nil {
 		return fmt.Errorf("with admin rights filtered out: %w", err)
 	}
 	return r.started(&pi, "with admin rights filtered out")
 }
 
 func (r *testReader) startAsIs(cmdline string) error {
-	app, _ := windows.UTF16PtrFromString(r.Path)
+	app, _ := windows.UTF16PtrFromString(r.exe)
 	cmd, _ := windows.UTF16PtrFromString(cmdline)
 	si := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
 	var pi windows.ProcessInformation
-	if err := windows.CreateProcess(app, cmd, nil, nil, false, windows.CREATE_NO_WINDOW, nil, nil, &si, &pi); err != nil {
+	if err := windows.CreateProcess(app, cmd, nil, nil, false, r.creationFlags(), nil, nil, &si, &pi); err != nil {
 		return err
 	}
 	return r.started(&pi, "as started")
 }
 
-// Close ends the fake stealer (if it's still there) and deletes its file.
+// Close ends the fake stealer (if it's still there) and deletes its file,
+// through the handle that held it: never by name (Temp is the person's: a
+// junction there could send a delete by name to any file at all).
 func (r *testReader) Close() {
+	if r.thread != 0 {
+		windows.CloseHandle(r.thread)
+		r.thread = 0
+	}
 	if r.proc != 0 {
 		windows.TerminateProcess(r.proc, 0)
 		windows.WaitForSingleObject(r.proc, 5000)
@@ -286,8 +355,46 @@ func (r *testReader) Close() {
 		r.proc = 0
 	}
 	if r.lock != 0 {
+		for i := 0; i < 20; i++ { // the file can stay in use a moment after the process ends
+			if deleteByHandle(r.lock) == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
 		windows.CloseHandle(r.lock)
 		r.lock = 0
 	}
-	os.Remove(r.Path)
+}
+
+// deleteByHandle deletes the file open as h (with DELETE access); its name
+// goes at once.
+func deleteByHandle(h windows.Handle) error {
+	ex := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
+	err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&ex)), 4)
+	if err == nil {
+		return nil
+	}
+	del := byte(1) // FILE_DISPOSITION_INFO (volumes without POSIX deletes)
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, &del, 1)
+}
+
+// finalPath is where the file open as h really is (junctions resolved), as
+// a plain C:\… path.
+func finalPath(h windows.Handle) (string, error) {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0) // FILE_NAME_NORMALIZED, VOLUME_NAME_DOS
+	if err != nil {
+		return "", err
+	}
+	if int(n) >= len(buf) {
+		return "", fmt.Errorf("path too long")
+	}
+	p := windows.UTF16ToString(buf[:n])
+	switch {
+	case strings.HasPrefix(p, `\\?\UNC\`):
+		return "", fmt.Errorf("%s is on a network share: not running it from there", p)
+	case strings.HasPrefix(p, `\\?\`):
+		p = p[4:]
+	}
+	return p, nil
 }

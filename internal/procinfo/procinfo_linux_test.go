@@ -107,3 +107,36 @@ func TestCodeFilesOf(t *testing.T) {
 		t.Errorf("codeFilesOf = %q, want %q", got, want)
 	}
 }
+
+// A system update deletes the old version of a library that running programs
+// still have loaded (seen on Fedora: KDE's file indexer kept
+// /usr/lib64/libpng16.so.16.58.0 after the update put …16.59.0 in its place,
+// and was frozen as running "a library anything running as you could have put
+// there"). Gone from a root-only folder: only root could have removed it.
+// Gone from a folder you can write to: still foreign.
+func TestDeletedLibraryJudgedByItsFolder(t *testing.T) {
+	sys := "/usr/lib"
+	if st, err := os.Stat(sys); err != nil || !st.IsDir() {
+		t.Skip("no /usr/lib here")
+	}
+	gone := sys + "/libaba-test-replaced-by-update.so.1.2.3"
+	if _, err := os.Lstat(gone); err == nil {
+		t.Skip(gone + " exists")
+	}
+	if foreignLib(gone, true) {
+		t.Fatalf("a library an update deleted from %s should not be foreign", sys)
+	}
+	if !foreignLib(gone, false) {
+		t.Fatal("a library that was never there and isn't marked deleted should still be foreign")
+	}
+	user := t.TempDir() + "/evil.so"
+	if !foreignLib(user, true) {
+		t.Fatal("a library loaded from a folder you can write to and then deleted should be foreign")
+	}
+	if err := os.WriteFile(user, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !foreignLib(user, false) {
+		t.Fatal("a library in a folder you can write to should be foreign")
+	}
+}

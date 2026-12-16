@@ -1,6 +1,9 @@
 package etw
 
 import (
+	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -28,5 +31,13 @@ func TestLayouts(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s: %d, want %d", c.name, c.got, c.want)
 		}
+	}
+}
+
+// A test's sessions are its own: starting one never stops the installed
+// service's session of the same name.
+func TestTestSessionsHaveTheirOwnNames(t *testing.T) {
+	if n := ownName("ABA Real Data Watch"); n == "ABA Real Data Watch" || !strings.Contains(n, strconv.Itoa(os.Getpid())) {
+		t.Fatalf("ownName = %q", n)
 	}
 }

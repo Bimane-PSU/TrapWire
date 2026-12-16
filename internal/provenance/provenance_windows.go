@@ -2,9 +2,11 @@ package provenance
 
 // On Windows, who made a program is its Authenticode signature: embedded in
 // the file, or (how most of Windows itself is signed) listed in a system
-// catalog. Signer is the certificate's display name.
+// catalog. Signer is the certificate's display name. A Store app's files
+// have neither: their package vouches for them (package_windows.go).
 
 import (
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -114,28 +116,63 @@ func Verify(path string) Result {
 	}
 	if e, ok := cache[key]; ok {
 		cacheMu.Unlock()
-		return e.res
+		return withRevocation(e.res, path)
 	}
 	cacheMu.Unlock()
 
 	res := verifyEmbedded(path)
 	if !res.Signed {
-		if cr, ok := verifyCatalog(path); ok {
+		if pr, ok := verifyPackage(path); ok {
+			res = pr
+		} else if cr, ok := verifyCatalog(path); ok {
 			res = cr
 		}
 	}
 	cacheMu.Lock()
 	cache[key] = cacheEntry{res, time.Now()}
 	cacheMu.Unlock()
+	return withRevocation(res, path)
+}
+
+// MaxCatalog: a bigger file isn't looked up in the system catalogs by
+// VerifyHandle. Finding it there means hashing all of it, and the files
+// Windows signs through its catalogs (its own components) are far smaller:
+// a program padded to gigabytes would otherwise cost seconds.
+const MaxCatalog = 128 << 20
+
+// VerifyHandle checks the file open as h (path is only its name, for
+// Windows' records): the embedded signature, then the system catalogs
+// (for a file of at most MaxCatalog bytes, size), read through h alone, so
+// what's checked is that very file whatever its name leads to now. Not
+// cached. (A file with no signature of its own in a Store app's folder is
+// the exception: its package is asked about, by the path, which only
+// Windows' installer can write to. See package_windows.go.)
+func VerifyHandle(path string, h windows.Handle, size int64) Result {
+	res := withRevocation(verifyEmbeddedHandle(path, h), path)
+	if !res.Signed {
+		// (A Store app's: its package vouches for it. See package.go.)
+		if pr, ok := verifyPackage(path); ok {
+			return pr
+		}
+	}
+	if !res.Signed && size <= MaxCatalog {
+		if _, err := windows.Seek(h, 0, 0); err == nil {
+			if cr, ok := verifyCatalogHandle(path, h); ok {
+				res = cr
+			}
+		}
+	}
 	return res
 }
 
-func verifyEmbedded(path string) Result {
+func verifyEmbedded(path string) Result { return verifyEmbeddedHandle(path, 0) }
+
+func verifyEmbeddedHandle(path string, h windows.Handle) Result {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return Result{Error: err.Error()}
 	}
-	fi := windows.WinTrustFileInfo{Size: uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})), FilePath: p}
+	fi := windows.WinTrustFileInfo{Size: uint32(unsafe.Sizeof(windows.WinTrustFileInfo{})), FilePath: p, File: h}
 	return runWinTrust(windows.WTD_CHOICE_FILE, unsafe.Pointer(&fi), false)
 }
 
@@ -168,36 +205,44 @@ func runWinTrust(choice uint32, info unsafe.Pointer, catalog bool) Result {
 		res.Error = err.Error()
 	}
 	if res.Signed && data.StateData != 0 {
-		res.Signer = signerName(data.StateData)
+		var leaf *windows.CertContext
+		res.Signer, leaf = signerName(data.StateData)
+		res.Publisher = publisherOf(leaf)
+		if res.Valid && !catalog && leaf != nil {
+			// (Windows' own catalogs are never asked about: see revoke.go.)
+			res.revKey = certKey(leaf)
+		}
 	}
 	data.StateAction = windows.WTD_STATEACTION_CLOSE
 	windows.WinVerifyTrustEx(windows.HWND(windows.InvalidHandle), &windows.WINTRUST_ACTION_GENERIC_VERIFY_V2, &data)
 	return res
 }
 
-func signerName(state windows.Handle) string {
+// signerName is the signing certificate's display name, and the
+// certificate (OS-owned memory: only good until the state is closed).
+func signerName(state windows.Handle) (string, *windows.CertContext) {
 	prov, _, _ := procWTHelperProvDataFromStateData.Call(uintptr(state))
 	if prov == 0 {
-		return ""
+		return "", nil
 	}
 	sgnr, _, _ := procWTHelperGetProvSignerFromChain.Call(prov, 0, 0, 0)
 	if sgnr == 0 {
-		return ""
+		return "", nil
 	}
 	pc, _, _ := procWTHelperGetProvCertFromChain.Call(sgnr, 0)
 	if pc == 0 {
-		return ""
+		return "", nil
 	}
 	cert := (*(**cryptProviderCert)(unsafe.Pointer(&pc))).Cert // OS-owned memory
 	if cert == nil {
-		return ""
+		return "", nil
 	}
 	buf := make([]uint16, 256)
 	n := windows.CertGetNameString(cert, certNameSimpleDisplay, 0, nil, &buf[0], uint32(len(buf)))
 	if n <= 1 {
-		return ""
+		return "", cert
 	}
-	return windows.UTF16ToString(buf[:n])
+	return windows.UTF16ToString(buf[:n]), cert
 }
 
 // verifyCatalog looks the file's hash up in the system catalogs (how most
@@ -208,6 +253,10 @@ func verifyCatalog(path string) (Result, bool) {
 		return Result{}, false
 	}
 	defer windows.CloseHandle(f)
+	return verifyCatalogHandle(path, f)
+}
+
+func verifyCatalogHandle(path string, f windows.Handle) (Result, bool) {
 	p, _ := windows.UTF16PtrFromString(path)
 
 	for _, alg := range []string{"SHA256", "SHA1"} {
@@ -252,4 +301,25 @@ func verifyCatalog(path string) (Result, bool) {
 		}
 	}
 	return Result{}, false
+}
+
+// publisherOf is the certificate's subject and issuer organization, in
+// Result.Publisher's form ("" not readable).
+func publisherOf(c *windows.CertContext) string {
+	if c == nil || c.EncodedCert == nil || c.Length == 0 {
+		return ""
+	}
+	cert, err := x509.ParseCertificate(append([]byte(nil), unsafe.Slice(c.EncodedCert, c.Length)...))
+	if err != nil {
+		return ""
+	}
+	first := func(v []string) string {
+		if len(v) == 0 {
+			return ""
+		}
+		return v[0]
+	}
+	s := cert.Subject
+	return "O=" + first(s.Organization) + ";L=" + first(s.Locality) + ";ST=" + first(s.Province) + ";C=" + first(s.Country) +
+		";IssuerO=" + first(cert.Issuer.Organization)
 }

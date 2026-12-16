@@ -190,13 +190,14 @@ const catchUpWait = 4 * time.Second
 // Query answers q. It never guesses: a send is listed only if it was
 // certainly one of the members', or of what they started.
 func (r *Record) Query(q Query) Result {
+	return r.query(q, false)
+}
+
+func (r *Record) query(q Query, backup bool) Result {
 	r.mu.Lock()
-	catchUp := r.catchUp
+	can, now := r.catchUp != nil, r.now()
 	r.mu.Unlock()
-	behind := false
-	if catchUp != nil && !catchUp(catchUpWait) {
-		behind = true
-	}
+	behind := can && !r.caughtUpThrough(now, catchUpWait)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -210,10 +211,31 @@ func (r *Record) Query(q Query) Result {
 		res.Forgot = r.forgot
 	}
 
+	// A trust rule needs a recorded start, not the diagnostic best
+	// estimate used when a process has already disappeared.
+	var root *proc
+	if backup {
+		m := q.Members[0]
+		for _, p := range r.procs[m.PID] {
+			if p.start.Equal(m.Start) {
+				if root != nil {
+					return Result{}
+				}
+				root = p
+			}
+		}
+		if root == nil {
+			return Result{}
+		}
+	}
+
 	// The members' processes, and everything started by one of them.
 	in := map[*proc]string{} // -> how it's theirs ("" if a member)
 	from := map[*proc]time.Time{}
 	member := func(p *proc) (time.Time, bool) {
+		if backup {
+			return p.start, p == root
+		}
 		for _, m := range q.Members {
 			if m.PID != p.pid {
 				continue
@@ -224,7 +246,7 @@ func (r *Record) Query(q Query) Result {
 					return p.start, true
 				}
 			case m.Start.IsZero():
-				// The member had exited when the autopsy asked: only a
+				// The member had exited when the background check asked: only a
 				// process the record knows the life of can be pinned on it,
 				// and only if it lived in the time asked about.
 				if !p.start.IsZero() && (p.exit.IsZero() || !p.exit.Before(q.From)) && !p.start.After(q.To) {
@@ -256,6 +278,11 @@ func (r *Record) Query(q Query) Result {
 					continue
 				}
 				parent := r.find(p.ppid, p.start, time.Time{})
+				if backup && (parent == nil || parent == p || parent.start.IsZero() || p.start.Before(parent.start) ||
+					(!parent.exit.IsZero() && p.start.After(parent.exit)) || (p.creator != 0 && p.creator != p.ppid) ||
+					(p.parentSeq != 0 && p.parentSeq != parent.seq)) {
+					continue
+				}
 				if parent == nil || parent == p {
 					// Its parent isn't in the record: one of the members
 					// still counts, if it was running then.
@@ -301,7 +328,18 @@ func (r *Record) Query(q Query) Result {
 					continue
 				}
 				s.bursts = append(s.bursts, b)
-				s.names = append(s.names, nameAt(looked, b.from))
+				name := nameAt(looked, b.from)
+				if backup {
+					// A later lookup is useful context for a report, but it
+					// cannot identify the host of an earlier connection.
+					name = ""
+					for _, x := range looked {
+						if !x.at.After(b.from) && !x.at.Before(p.start) {
+							name = x.name
+						}
+					}
+				}
+				s.names = append(s.names, name)
 				s.Bytes += b.bytes
 				if s.First.IsZero() || b.from.Before(s.First) {
 					s.First = b.from

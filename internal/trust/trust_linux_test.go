@@ -39,3 +39,40 @@ func TestSweepByBackupCommand(t *testing.T) {
 		t.Fatal("trusted with every bait without knowing the command")
 	}
 }
+
+// A program in a toolbox container is seen through one of its processes'
+// view of the files (/proc/<pid>/root/…), a different path every run:
+// "It's mine" pins its fingerprint on any such path, named by its container.
+func TestToolboxProgramRule(t *testing.T) {
+	a := &alerts.Alert{ID: "x", Verdict: classify.Verdict{Container: "fedora-toolbox-45 toolbox"},
+		Baits:   []alerts.BaitHit{{ID: "aws"}},
+		Process: &alerts.Process{Image: "/proc/39900/root/usr/bin/cat", CommandLine: "cat /home/u/.aws/credentials", SHA256: "AB12"}}
+	r, why := Rule(a)
+	if why != "" {
+		t.Fatalf("not trustable: %s", why)
+	}
+	if r.Path != "/proc/*/root/usr/bin/cat" || r.SHA256 != "ab12" || r.CommandLine != a.Process.CommandLine || !strings.Contains(r.Note, "in your fedora-toolbox-45 toolbox container") {
+		t.Fatalf("rule %+v", r)
+	}
+	if !classify.Glob(r.Path, "/proc/41022/root/usr/bin/cat") || classify.Glob(r.Path, "/usr/bin/cat") {
+		t.Fatalf("%s doesn't match the next run's view only", r.Path)
+	}
+	a.Process.SHA256 = ""
+	if _, why := Rule(a); why == "" {
+		t.Fatal("trusted without its fingerprint")
+	}
+}
+
+func TestToolboxBackupRule(t *testing.T) {
+	a := &alerts.Alert{ID: "x", Verdict: classify.Verdict{Container: "fedora-toolbox-45 toolbox"},
+		Baits:   []alerts.BaitHit{{ID: "aws"}},
+		Process: &alerts.Process{Image: "/proc/39900/root/usr/bin/rsync", CommandLine: "rsync -a /home/u /backup", SHA256: "AB12"}}
+	r, why := Rule(a)
+	if why != "" || r.Path != "/proc/*/root/usr/bin/rsync" || r.SHA256 != "ab12" || r.CommandLine != a.Process.CommandLine || !strings.Contains(r.Note, "fedora-toolbox-45") {
+		t.Fatalf("toolbox backup: %+v, %q", r, why)
+	}
+	a.Process.SHA256 = ""
+	if _, why := Rule(a); why == "" {
+		t.Fatal("container backup without its hash")
+	}
+}

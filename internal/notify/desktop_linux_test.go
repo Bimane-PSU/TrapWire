@@ -1,8 +1,13 @@
 package notify
 
 import (
+	"os"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 // The shared popup text names its answers "Yes = …"; on Linux they become
@@ -29,5 +34,20 @@ func TestButtonsFromMessageBoxText(t *testing.T) {
 	_, as = buttons("Restore?\nYes = Restore the internet now (only if you're sure)\nNo = Keep it isolated", mbYesNo|mbIconError)
 	if as[0].label != "Restore the internet now" || as[1].label != "Keep it isolated" {
 		t.Fatalf("labels %+v", as)
+	}
+}
+
+// A popup whose unit is stopped (its alert was dealt with in the app) takes
+// its notification down: GNOME would keep it, and show it later.
+func TestPopupToldToGoClosesItsNotification(t *testing.T) {
+	stop := make(chan os.Signal, 1)
+	var closed []uint32
+	d := &desktop{sig: make(chan *dbus.Signal), stop: stop, closer: func(id uint32) { closed = append(closed, id) }}
+	stop <- syscall.SIGTERM
+	if key := d.wait(7, time.Hour); key != "" {
+		t.Fatalf("answer %q", key)
+	}
+	if len(closed) != 1 || closed[0] != 7 {
+		t.Fatalf("closed %v", closed)
 	}
 }

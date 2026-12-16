@@ -47,7 +47,7 @@ func TestMineLines(t *testing.T) {
 	if len(l) != 2 || l[0] != "Wallet it mines for: w1" || l[1] != "Miner: XMRig/6.24.0" {
 		t.Errorf("%q", l)
 	}
-	if c := Checklist(&Alert{Kind: KindMiner}); len(c) < 4 || !strings.Contains(c[0], "miner") {
+	if c := Checklist(&Alert{Kind: KindPoolClient}); len(c) < 4 || !strings.Contains(c[0], "miner") {
 		t.Errorf("miner checklist: %q", c)
 	}
 }

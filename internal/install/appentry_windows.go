@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/appsec"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
@@ -32,7 +33,7 @@ const AppName = "A Better Antivirus"
 
 const (
 	appPublisher = "A Better Antivirus contributors"
-	appURL       = "https://github.com/vulnix0x4/a-better-antivirus"
+	appURL       = "https://abetterantivirus.com"
 
 	// Windows lists whatever has a key under here. The key's own name is never shown.
 	uninstallKeyPath = `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\` + paths.ServiceName
@@ -44,7 +45,14 @@ type appEntry struct {
 	keyPath string
 	menuDir string // the Start menu's Programs folder
 	exe     string // the installed aba.exe
+	app     string // the installed desktop app (aba-app.exe)
 	dir     string // the program folder
+	// toastKey is the notifications' app ID key under root (registerToast;
+	// "" in tests: nothing is registered).
+	toastKey string
+	// linkKey is the aba-alert: link's key under root, which the
+	// notifications' buttons open (registerToastLink; "" in tests).
+	linkKey string
 }
 
 func systemAppEntry() (appEntry, error) {
@@ -56,30 +64,47 @@ func systemAppEntry() (appEntry, error) {
 		return appEntry{}, fmt.Errorf("find the Start menu folder: %v", err)
 	}
 	return appEntry{
-		root:    registry.LOCAL_MACHINE,
-		keyPath: uninstallKeyPath,
-		menuDir: menu,
-		exe:     paths.InstalledCLI(),
-		dir:     paths.InstallDir(),
+		root:     registry.LOCAL_MACHINE,
+		keyPath:  uninstallKeyPath,
+		menuDir:  menu,
+		exe:      paths.InstalledCLI(),
+		app:      paths.InstalledApp(),
+		dir:      paths.InstallDir(),
+		toastKey: toastKeyPath,
+		linkKey:  toastLinkKey,
 	}, nil
 }
 
 // appSteps put ABA where people look for an installed program: Windows'
 // "Installed apps" list and the Start menu. removeAppSteps undo it on uninstall.
 func appSteps(version string) []Step {
-	return []Step{{Name: "Adding ABA to Installed apps and the Start menu", Soft: true, Run: func() (string, error) {
-		return "listed as \"" + AppName + "\"", RegisterApp(version)
-	}}}
+	self, _ := os.Executable()
+	return []Step{
+		// The desktop app first: the Start menu entry below is made for it.
+		{Name: "Installing the ABA app", Soft: true, Run: func() (string, error) { return installApp(self, version) }},
+		// The app window's browser folder, made by setup (as an
+		// administrator) before anyone else could make it.
+		{Name: "Preparing the ABA app's window folder", Soft: true, Run: func() (string, error) { return "", appsec.PrepareFullViewRoot() }},
+		{Name: "Adding ABA to Installed apps and the Start menu", Soft: true, Run: func() (string, error) {
+			return "listed as \"" + AppName + "\"", RegisterApp(version)
+		}},
+	}
 }
 
 func removeAppSteps() []Step {
-	return []Step{{Name: "Removing ABA from Installed apps and the Start menu", Soft: true, Run: func() (string, error) {
-		return "", UnregisterApp()
-	}}}
+	return []Step{
+		{Name: "Removing ABA from Installed apps and the Start menu", Soft: true, Run: func() (string, error) {
+			return "", UnregisterApp()
+		}},
+		// The app's own files go with the program folder; what WebView2 kept
+		// for it is in each person's folder.
+		{Name: "Removing the ABA app's browser data", Soft: true, Run: removeAppData},
+	}
 }
 
-// RegisterApp lists ABA under Installed apps and adds the Start menu shortcut
-// (which opens the dashboard). Safe to repeat.
+// RegisterApp lists ABA under Installed apps and adds the Start menu
+// shortcuts: "ABA" (the app) when the app is installed, otherwise "A Better
+// Antivirus" (the terminal dashboard) and "ABA alerts". Safe to repeat.
 func RegisterApp(version string) error {
 	e, err := systemAppEntry()
 	if err != nil {
@@ -92,6 +117,7 @@ func RegisterApp(version string) error {
 // Installed apps entry. An install from before ABA had such an entry gets the
 // entry and the shortcut now. A shortcut you deleted yourself stays deleted.
 func RefreshApp(version string) error {
+	appsec.PrepareFullViewRoot() // an install from before setup made it (the app checks it again)
 	e, err := systemAppEntry()
 	if err != nil {
 		return err
@@ -110,18 +136,18 @@ func UnregisterApp() error {
 
 func (e appEntry) shortcut() string { return filepath.Join(e.menuDir, AppName+".lnk") }
 
-// ReportsName is the Start menu entry that opens every report ABA wrote
-// about a program it caught (`aba reports`).
-const ReportsName = "ABA reports"
+// AlertsName is the Start menu entry that lists every alert ABA saved
+// about a program it caught (`aba alerts`).
+const AlertsName = "ABA alerts"
 
-func (e appEntry) reportsShortcut() string { return filepath.Join(e.menuDir, ReportsName+".lnk") }
+func (e appEntry) alertsShortcut() string { return filepath.Join(e.menuDir, AlertsName+".lnk") }
 
-// reportsMade is set on the Installed apps entry once ABA has made the
-// reports shortcut, so an update doesn't put it back after you deleted it.
-const reportsMade = "ABAReportsShortcut"
+// alertsMade is set on the Installed apps entry once ABA has made the
+// alerts shortcut, so an update doesn't put it back after you deleted it.
+const alertsMade = "ABAAlertsShortcut"
 
-func (e appEntry) addReportsShortcut() error {
-	if err := createShortcut(e.reportsShortcut(), e.exe, "reports", e.dir, "Every program ABA caught, and what it did, in your web browser"); err != nil {
+func (e appEntry) addAlertsShortcut() error {
+	if err := createShortcut(e.alertsShortcut(), e.exe, "alerts", e.dir, "View the alerts ABA saved on this computer"); err != nil {
 		return err
 	}
 	k, err := registry.OpenKey(e.root, e.keyPath, registry.SET_VALUE)
@@ -129,7 +155,7 @@ func (e appEntry) addReportsShortcut() error {
 		return err
 	}
 	defer k.Close()
-	return k.SetDWordValue(reportsMade, 1)
+	return k.SetDWordValue(alertsMade, 1)
 }
 
 func (e appEntry) registered() bool {
@@ -141,40 +167,72 @@ func (e appEntry) registered() bool {
 	return true
 }
 
-func (e appEntry) register(version string) error {
+func (e appEntry) registerEntries(version string) error {
 	if err := e.writeKey(version); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(e.menuDir, 0o755); err != nil {
 		return err
 	}
+	if fileExists(e.app) {
+		// With the app, the Start menu has one ABA entry: the app, which
+		// shows the alerts too.
+		if err := e.addAppShortcut(); err != nil {
+			return err
+		}
+		return e.removeTerminalShortcuts()
+	}
+	// Left out (or never there): the terminal dashboard and the alerts in
+	// the browser, and no entry that opens nothing.
 	if err := createShortcut(e.shortcut(), e.exe, "", e.dir, "See whether you're protected and what touched your baits"); err != nil {
 		return err
 	}
-	return e.addReportsShortcut()
+	if err := e.addAlertsShortcut(); err != nil {
+		return err
+	}
+	if err := os.Remove(e.appShortcut()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
-func (e appEntry) refresh(version string) error {
+// removeTerminalShortcuts takes away the two entries from before the app
+// ("A Better Antivirus", the terminal dashboard, and "ABA alerts"): the
+// app's "ABA" does what both did.
+func (e appEntry) removeTerminalShortcuts() error {
+	var errs []error
+	for _, lnk := range []string{e.shortcut(), e.alertsShortcut()} {
+		if err := os.Remove(lnk); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e appEntry) refreshEntries(version string) error {
 	if !e.registered() {
-		return e.register(version)
+		return e.registerEntries(version)
 	}
 	if err := e.writeKey(version); err != nil {
 		return err
 	}
-	// An install from before there were reports gets their shortcut now, once.
+	// An install from before there were alerts, or the app, gets their
+	// shortcut now, once (the alerts one only without the app).
 	k, err := registry.OpenKey(e.root, e.keyPath, registry.QUERY_VALUE)
 	if err != nil {
 		return err
 	}
-	_, _, err = k.GetIntegerValue(reportsMade)
+	_, _, err = k.GetIntegerValue(alertsMade)
 	k.Close()
-	if err == nil {
-		return nil
+	if err != nil && !fileExists(e.app) {
+		if err := os.MkdirAll(e.menuDir, 0o755); err != nil {
+			return err
+		}
+		if err := e.addAlertsShortcut(); err != nil {
+			return err
+		}
 	}
-	if err := os.MkdirAll(e.menuDir, 0o755); err != nil {
-		return err
-	}
-	return e.addReportsShortcut()
+	return e.appShortcutOnce()
 }
 
 // UninstallCommand is what Windows runs when you pick Uninstall in its list.
@@ -230,11 +288,11 @@ func (e appEntry) writeKey(version string) error {
 }
 
 func (e appEntry) unregister() error {
-	var errs []error
+	errs := []error{e.unregisterToast()}
 	if err := registry.DeleteKey(e.root, e.keyPath); err != nil && !errors.Is(err, registry.ErrNotExist) {
 		errs = append(errs, err)
 	}
-	for _, lnk := range []string{e.shortcut(), e.reportsShortcut()} {
+	for _, lnk := range []string{e.shortcut(), e.alertsShortcut(), e.appShortcut()} {
 		if err := os.Remove(lnk); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
@@ -242,8 +300,9 @@ func (e appEntry) unregister() error {
 	return errors.Join(errs...)
 }
 
-// dirSizeKB adds up the files directly in dir (the program folder holds just
-// the two copies of ABA; downloaded updates in its subfolder don't count).
+// dirSizeKB adds up the files directly in dir (the program folder holds the
+// two copies of ABA and the app; downloaded updates in its subfolder don't
+// count).
 func dirSizeKB(dir string) uint32 {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -355,4 +414,22 @@ func createShortcut(lnk, target, args, workDir, description string) error {
 		return fmt.Errorf("create shortcut %s: %w", lnk, err)
 	}
 	return nil
+}
+
+// register and refresh also name ABA's notifications (registerToast). That
+// failing doesn't undo the rest (the notifications fall back to PowerShell's
+// name), but it's said.
+func (e appEntry) register(version string) error {
+	return withToast(e.registerEntries(version), e.registerToast())
+}
+
+func (e appEntry) refresh(version string) error {
+	return withToast(e.refreshEntries(version), e.registerToast())
+}
+
+func withToast(err, toast error) error {
+	if toast != nil {
+		return errors.Join(err, fmt.Errorf("naming ABA's notifications: %w", toast))
+	}
+	return err
 }

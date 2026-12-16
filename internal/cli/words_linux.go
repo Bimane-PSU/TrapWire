@@ -4,21 +4,21 @@ package cli
 var words = struct {
 	watchedBy, welcomeWatch, welcomeNote, testNothingLeaves, testNetwork string
 	uninstallShort, uninstallDesc, uninstallDone                         string
-	signed, unsigned, learnWarning, noRules, ignoreExample, tricks       string
+	signed, unsigned, trustWarning, noRules, ignoreExample, tricks       string
 	catalogShort, renameShort, instantLong                               string
 	demoTitle, demoSummary, demoBait, demoImage                          string
 }{
 	watchedBy:         "%d planted, watched by the kernel (fanotify)",
 	welcomeWatch:      "Has the kernel watch them (fanotify)",
 	welcomeNote:       "no driver, no scanning, no slowdown",
-	testNothingLeaves: "You'll watch it get frozen and see the alert. Nothing leaves this machine.",
-	testNetwork:       "exactly the way a stealer would. Nothing leaves this machine and your network isn't touched.",
+	testNothingLeaves: "You'll watch it get frozen and see the alert. The test program runs locally.",
+	testNetwork:       "exactly the way a stealer would. It runs locally.",
 	uninstallShort:    "Remove it and every bait, and undo everything it changed",
 	uninstallDesc:     "Removes the service, every bait, ABA's firewall rules and its frozen and cut-off groups,\nletting go of anything still in them.",
 	uninstallDone:     " Everything it changed is undone.",
 	signed:            "  package: ",
 	unsigned:          "  NO PACKAGE",
-	learnWarning:      "Only ignore software you recognise. Programs no package owns are almost never safe to ignore.",
+	trustWarning:      "Only trust software you recognise. Programs no package owns are almost never safe to trust.",
 	noRules:           "No ignore rules (desktop search and antivirus scanners are always ignored).",
 	ignoreExample:     `  sudo aba ignore add "/usr/bin/restic" --signer restic`,
 	tricks:            "--allow-tricks needs --signer for a program in a folder you can write to: anything could be put at that path later",

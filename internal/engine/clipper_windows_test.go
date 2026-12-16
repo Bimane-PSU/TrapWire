@@ -30,14 +30,14 @@ func TestClipperIsCaught(t *testing.T) {
 	if !strings.HasPrefix(a.Title, "Clipper caught: update.exe") {
 		t.Errorf("title: %q", a.Title)
 	}
-	if len(a.Baits) != 1 || a.Baits[0].ID != ClipboardBait || a.Baits[0].Access != "swap" {
+	if len(a.Baits) != 1 || a.Baits[0].ID != AddressDecoy || a.Baits[0].Access != "swap" {
 		t.Errorf("bait hit: %+v", a.Baits)
 	}
 	if !strings.Contains(strings.Join(a.Verdict.Reasons, " | "), "1AttackerAddressyyyyyyyyyyyyyyyyy") {
 		t.Errorf("the attacker's address should be in the alert: %v", a.Verdict.Reasons)
 	}
-	if len(f.phone) != 1 || len(f.desktop) != 1 {
-		t.Errorf("notified: phone %v desktop %v", f.phone, f.desktop)
+	if len(f.desktop) != 1 {
+		t.Errorf("notified: desktop %v", f.desktop)
 	}
 }
 

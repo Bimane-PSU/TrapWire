@@ -77,7 +77,7 @@ const sameStart = time.Second
 type verdict int
 
 const (
-	notMine verdict = iota
+	dispute verdict = iota
 	mine
 	unsure
 )
@@ -108,7 +108,7 @@ func attribute(e *entry, members []Member) (v verdict, m Member, via, why string
 		}
 	}
 	if e.PPID == 0 {
-		return notMine, Member{}, "", ""
+		return dispute, Member{}, "", ""
 	}
 	for _, x := range members {
 		if x.PID != e.PPID {
@@ -117,11 +117,13 @@ func attribute(e *entry, members []Member) (v verdict, m Member, via, why string
 		switch {
 		case x.Start.IsZero():
 			return unsure, x, "", fmt.Sprintf("opened by a program process %d started, which had exited by the time ABA looked", e.PPID)
+		case !e.Start.IsZero() && e.Start.Before(x.Start.Add(-slack)):
+			continue // the child predates this use of the parent's PID
 		case !e.first.Before(x.Start.Add(slack)):
 			return mine, x, fmt.Sprintf("started by pid %d", x.PID), ""
 		}
 	}
-	return notMine, Member{}, "", ""
+	return dispute, Member{}, "", ""
 }
 
 // Query answers q. It never guesses: an open is in Reads only if it was
@@ -135,21 +137,34 @@ func (r *Recorder) Query(q Query) Result {
 		names[id] = c
 	}
 	in := func(t time.Time) bool { return !t.Before(q.From.Add(-slack)) && !t.After(q.To) }
-	for _, e := range r.byKey {
-		if !in(e.last) && !in(e.first) {
+	for _, saved := range r.byKey {
+		e := *saved
+		firstIn, lastIn := in(e.first), in(e.last)
+		if !lastIn && !firstIn {
 			continue
+		}
+		// Only the two endpoints of a group of opens have timestamps.
+		// When the group crosses a boundary only one is certain.
+		if !firstIn {
+			e.first, e.count = e.last, 1
+			if e.Start.IsZero() {
+				e.Image = ""
+			}
+		} else if !lastIn {
+			e.last, e.count = e.first, 1
 		}
 		c := names[e.store]
 		name, kind := e.store, ""
 		if c != nil {
 			name, kind = c.store.Name, c.store.Kind
 		}
-		v, m, via, why := attribute(e, q.Members)
+		v, m, via, why := attribute(&e, q.Members)
 		switch v {
 		case mine:
 			first := e.first
-			if !m.Start.IsZero() && first.Before(m.Start) {
+			if e.Start.IsZero() && !m.Start.IsZero() && first.Before(m.Start) {
 				first = e.last // the earlier ones were another program's with the same number
+				e.count, e.Image = 1, ""
 			}
 			img := e.Image
 			if img == "" {
@@ -204,13 +219,14 @@ func (r *Recorder) Query(q Query) Result {
 			res.Lapses = append(res.Lapses, l)
 		}
 	}
+	sort.Slice(res.Lapses, func(i, j int) bool { return res.Lapses[i].From.Before(res.Lapses[j].From) })
 	if r.forgot.After(q.From) {
 		res.Forgot = r.forgot
 	}
 	return res
 }
 
-// Status is how the recorder is doing, for `aba doctor` and the autopsy.
+// Status is how the recorder is doing, for `aba doctor` and the background check.
 type Status struct {
 	Stores, Watched, Absent int
 	Entries                 int

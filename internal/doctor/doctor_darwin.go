@@ -11,14 +11,28 @@ import (
 // the service, so what it last recorded is shown, and whether it's watching
 // right now.
 func checkDetection(admin bool, st *config.State, add func(l Level, name, detail, fix string)) {
-	const fix = "System Settings > Privacy & Security > Full Disk Access: switch on \"" + paths.ServiceDisplayName + "\" (`sudo aba doctor --fix` opens it)"
+	detectionStatus(st, svcctl.Watching(), add)
+}
+
+func detectionStatus(st *config.State, watching bool, add func(l Level, name, detail, fix string)) {
+	const fix = "System Settings > Privacy & Security > Full Disk Access: switch on \"" + paths.ServiceDisplayName + "\" (ABA's background service; `sudo aba doctor --fix` opens it)"
 	seen := false
 	if st != nil {
 		for _, h := range st.Health {
 			if h.Name != "Watching baits" && h.Name != "Finder copies" {
 				continue
 			}
-			seen = seen || h.Name == "Watching baits"
+			if h.Name == "Watching baits" {
+				seen = true
+				if watching != h.OK {
+					if watching {
+						add(OK, h.Name, "the service is watching again", "")
+					} else {
+						add(Problem, h.Name, "ABA couldn't confirm that the service is still watching the baits", fix)
+					}
+					continue
+				}
+			}
 			l := OK
 			switch {
 			case h.OK:
@@ -37,10 +51,10 @@ func checkDetection(admin bool, st *config.State, add func(l Level, name, detail
 	if seen {
 		return
 	}
-	if svcctl.Watching() {
-		add(OK, "Watching baits", "on; the service hasn't reported its check yet", "")
-	} else if s, _ := svcctl.Status(); s == svcctl.Running {
-		add(Problem, "Watching baits", "the service runs but isn't watching the baits: it most likely lacks Full Disk Access", fix)
+	if watching {
+		add(OK, "Watching baits", "the service is watching. Its first check is pending", "")
+	} else {
+		add(Problem, "Watching baits", "ABA couldn't confirm that the service is watching the baits", fix)
 	}
 }
 
@@ -51,10 +65,10 @@ func fixDetection() []string {
 		return nil
 	}
 	if err := svcctl.OpenFullDiskAccess(); err != nil {
-		return []string{"couldn't open Full Disk Access (" + err.Error() + "): open System Settings > Privacy & Security > Full Disk Access and switch on \"" + paths.ServiceDisplayName + "\""}
+		return []string{"couldn't open Full Disk Access (" + err.Error() + "): open System Settings > Privacy & Security > Full Disk Access and switch on \"" + paths.ServiceDisplayName + "\" (ABA's background service)"}
 	}
 	svcctl.Send(svcctl.CheckNow)
-	return []string{"opened Full Disk Access in System Settings: switch on \"" + paths.ServiceDisplayName + "\""}
+	return []string{"opened Full Disk Access in System Settings: switch on \"" + paths.ServiceDisplayName + "\" (ABA's background service)"}
 }
 
 // syncTools are sync and backup programs (process name, lowercase -> product):
@@ -78,3 +92,22 @@ const (
 // recentFolder: macOS keeps the files you opened in its own lists, not as
 // shortcut files, so there's nothing of that kind to check.
 func recentFolder(u config.UserInfo) string { return "" }
+
+// checkAppControl: nothing here refuses programs the way Windows' Smart App
+// Control does.
+func checkAppControl(running bool, add func(l Level, name, detail, fix string)) {}
+
+// waitingWhy says why the baits in the "Baits waiting" check aren't planted
+// yet, and what lets ABA plant them: Full Disk Access, unless the service
+// has it already (then it's up to macOS: the service keeps trying).
+func waitingWhy(*config.Config, *config.State) (why, fix string) {
+	if svcctl.Watching() {
+		return "macOS still doesn't let ABA make their folders, even with Full Disk Access. ABA tries again every 5 minutes", ""
+	}
+	return "macOS didn't let ABA make their folders. ABA plants them by itself once it has Full Disk Access",
+		"System Settings > Privacy & Security > Full Disk Access: switch on \"" + paths.ServiceDisplayName + "\" (ABA's background service)"
+}
+
+func detectionRepair() repairPlan {
+	return repairPlan{func(add addResult) { detectionStatus(nil, svcctl.Watching(), add) }, func() { fixDetection() }}
+}

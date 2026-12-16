@@ -37,8 +37,8 @@ func sampleAlert() *alerts.Alert {
 
 func TestRenderDashboardAndAlert(t *testing.T) {
 	cfg := config.Default()
-	cfg.ApplyPreset("strict") // learning mode only shows when it changes something
-	cfg.LearningUntil = time.Now().Add(50 * time.Hour)
+	cfg.ApplyPreset("strict")
+	cfg.StrictCheckOwed = true // updated mid-learning: the Strict check is pointed to
 	st := config.NewState()
 	st.Heartbeat = time.Now().Add(-40 * time.Second)
 	st.Health = []config.HealthItem{{Name: "File auditing", OK: true, Detail: "on"}}
@@ -50,7 +50,7 @@ func TestRenderDashboardAndAlert(t *testing.T) {
 		Baits: []alerts.BaitHit{{Name: "passwords.txt on the Desktop"}}, Process: &alerts.Process{Image: `C:\Program Files (x86)\Microsoft\Copilot\Application\copilotapp.exe`}}
 	d := StatusData{Cfg: cfg, State: st, Service: svcctl.Running, Alerts: []*alerts.Alert{sampleAlert(), info}}
 	out := RenderStatus(d)
-	for _, want := range []string{"RESPONSE ACTIVE", "1 process frozen", "learning, ", "svch0st.exe", "copilotapp.exe", "2 of 2 baits healthy"} {
+	for _, want := range []string{"RESPONSE ACTIVE", "1 process frozen", "aba preset --review", "svch0st.exe", "copilotapp.exe", "2 of 2 baits healthy"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("dashboard missing %q", want)
 		}

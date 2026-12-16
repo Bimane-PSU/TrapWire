@@ -4,6 +4,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -11,23 +12,60 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
+	"github.com/vulnix0x4/a-better-antivirus/internal/install"
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+	"github.com/vulnix0x4/a-better-antivirus/internal/plainerr"
 	"github.com/vulnix0x4/a-better-antivirus/internal/service"
 	"github.com/vulnix0x4/a-better-antivirus/internal/ui"
 )
 
 var Version = "dev"
 
+var systemCommands []*cobra.Command
+
 // Execute runs the CLI and returns the process exit code.
 func Execute() int {
 	service.Version = Version
+	install.InstalledVersion = Version
+	scanModes(os.Args[1:])
 	root := newRoot()
-	err := root.Execute()
+	run := root.Execute
+	if publicInvocation() {
+		run = func() error { return executePublic(root, os.Args[2:]) }
+	}
+	var captured func() string
+	var err error
+	if jsonMode {
+		captured = captureStdout()
+		err = runForApp(run)
+	} else {
+		err = run()
+	}
 	code := 0
 	if err != nil && !errors.Is(err, errRelaunched) {
-		ui.Fail(err)
 		code = 1
+		if plainerr.Classify(err) == plainerr.Bug {
+			code = 2
+		} else if install.AVBlocked(err) {
+			// An antivirus took one of ABA's files: exit with the code
+			// Setup and install.sh explain in their own words.
+			code = install.AVExitCode
+		}
 	}
-	if shouldPause() && !(noPause && code == 0) {
+	if captured != nil {
+		printJSON(err, captured())
+		return code
+	}
+	if code != 0 {
+		ui.Fail(err)
+		if code == install.AVExitCode {
+			fmt.Fprintln(os.Stderr, "\n"+ui.Dim.Render(install.AVHint()))
+		} else if why := plainerr.Explain(err); why != "" {
+			// What it means and what to do, in plain words (package plainerr).
+			fmt.Fprintln(os.Stderr, "\n"+ui.Dim.Render(why))
+		}
+	}
+	if !publicInvocation() && shouldPause() && !(noPause && code == 0) {
 		pause()
 	}
 	return code
@@ -46,9 +84,17 @@ func newRoot() *cobra.Command {
 			if _, err := config.LoadConfig(); errors.Is(err, config.ErrNotInstalled) {
 				return welcome()
 			}
-			return ui.RunDashboard(false)
+			err := ui.RunDashboard(false)
+			screenReaderHint()
+			return err
 		},
 	}
+	root.PersistentFlags().BoolVar(&jsonMode, "json", jsonMode, "print one line of JSON {ok, message, details} instead of text (for programs)")
+	root.PersistentFlags().BoolVar(&yesMode, "yes", yesMode, "never ask: take the default answer, and fail instead of asking for administrator rights")
+	root.PersistentFlags().MarkHidden("json")
+	root.PersistentFlags().MarkHidden("yes")
+	root.PersistentFlags().BoolVar(&popupMode, popupFlag, false, "")
+	root.PersistentFlags().MarkHidden(popupFlag)
 	root.PersistentFlags().Bool(pauseFlag[2:], false, "")
 	root.PersistentFlags().MarkHidden(pauseFlag[2:])
 	cobra.EnableCommandSorting = false // keep the order below: most useful first
@@ -71,12 +117,21 @@ func newRoot() *cobra.Command {
 		}
 	}
 	add("main", statusCmd(), alertsCmd(), testCmd(), doctorCmd(), learnCmd())
-	add("respond", trustCmd(), killCmd(), resumeCmd(), releaseCmd(), reportCmd(), reportsCmd(), autopsyCmd(), exportIOCCmd())
-	add("setup", installCmd(), configureCmd(), updateCmd(), baitCmd(), ignoreCmd(), instantCmd(), recorderCmd(), clipboardCmd(), minersCmd(), phoneCmd(), uninstallCmd())
-	root.AddCommand(serviceCmd(), notifyCmd(), testReaderCmd())
-	root.AddCommand(clipGuardCmds()...)
-	root.AddCommand(minerCmds()...)
-	root.AddCommand(windowCheckCmds()...)
+	add("respond", trustCmd(), killCmd(), resumeCmd(), releaseCmd(), reconnectCmd(), allowCmd())
+	add("setup", installCmd(), configureCmd(), accountsCmd(), updateCmd(), baitCmd(), ignoreCmd(), knowCmd(), presetCmd(), instantCmd(), agentsCmd(), recentCmd())
+	stopCmds := stopCmds()
+	add("main", stopCmds[0], stopCmds[1])
+	add("setup", displayCmd(), pageMarkCmd())
+	if c := screenReaderCmd(); paths.ScreenReaderFile() != "" {
+		add("setup", c)
+	} else {
+		c.Hidden = true
+		root.AddCommand(c)
+	}
+	add("setup", uninstallCmd())
+	root.AddCommand(serviceCmd(), notifyCmd(), testReaderCmd(), signedByMicrosoftCmd(), stopCmds[2], stallWatchCmd(), diagnoseCmd(), setupGuardCmd())
+	root.AddCommand(systemCommands...)
+	root.AddCommand(experimentCmd()) // (hidden: test experiments)
 	return root
 }
 
@@ -147,7 +202,11 @@ func statusCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "status",
 		Short: "Live dashboard (same as plain aba)",
-		RunE:  func(cmd *cobra.Command, args []string) error { return ui.RunDashboard(once) },
+		RunE: func(cmd *cobra.Command, args []string) error {
+			err := ui.RunDashboard(once)
+			screenReaderHint()
+			return err
+		},
 	}
 	c.Flags().BoolVar(&once, "once", false, "print once instead of a live view")
 	return c
@@ -159,11 +218,28 @@ func serviceCmd() *cobra.Command {
 	run := &cobra.Command{
 		Use: "run",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !console {
+				service.AutomaticTest = automaticTest
+			}
 			return service.Run(console)
 		},
 	}
 	run.Flags().BoolVar(&console, "console", false, "run in the foreground (debugging)")
+	// The service starts itself again this way once it has fetched the bait
+	// places it was missing (service/places.go): stopped and started by a
+	// process of its own, which outlives the service it stops.
+	restart := &cobra.Command{
+		Use:  "restart",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireAdmin(); err != nil {
+				return err
+			}
+			return restartService(cmd.OutOrStdout())
+		},
+	}
 	c.AddCommand(run)
+	c.AddCommand(restart)
 	return c
 }
 

@@ -151,7 +151,9 @@ func Args(pid uint32) ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseProcArgs(b)
+	args, err := parseProcArgs(b)
+	// (A password on the command line never reaches an alert: see redact.go.)
+	return RedactSecrets(args), err
 }
 
 // parseProcArgs reads kern.procargs2: argc, the executable's path, padding,
@@ -181,6 +183,54 @@ func parseProcArgs(b []byte) ([]string, error) {
 		rest = rest[j+1:]
 	}
 	return args, nil
+}
+
+// Environ returns the environment a process was started with (NAME=value),
+// or nil if it can't be read. Only root (or the process's own user) may.
+func Environ(pid uint32) []string {
+	b, err := unix.SysctlRaw("kern.procargs2", int(pid))
+	if err != nil {
+		return nil
+	}
+	return parseProcEnv(b)
+}
+
+// parseProcEnv reads the environment that follows the arguments in
+// kern.procargs2 (see parseProcArgs).
+func parseProcEnv(b []byte) []string {
+	args, err := parseProcArgs(b)
+	if err != nil {
+		return nil
+	}
+	argc := int(binary.LittleEndian.Uint32(b[:4]))
+	if len(args) < argc {
+		return nil
+	}
+	rest := b[4:]
+	i := bytes.IndexByte(rest, 0)
+	rest = rest[i:]
+	for len(rest) > 0 && rest[0] == 0 {
+		rest = rest[1:]
+	}
+	for n := 0; n < argc; n++ {
+		j := bytes.IndexByte(rest, 0)
+		if j < 0 {
+			return nil
+		}
+		rest = rest[j+1:]
+	}
+	var env []string
+	for len(rest) > 0 {
+		j := bytes.IndexByte(rest, 0)
+		if j <= 0 {
+			break // (an empty string ends it; what follows is padding and the path again)
+		}
+		if kv := string(rest[:j]); strings.Contains(kv, "=") {
+			env = append(env, kv)
+		}
+		rest = rest[j+1:]
+	}
+	return env
 }
 
 // CommandLine returns the process command line, the way you'd type it.
@@ -246,6 +296,42 @@ func BaseName(p string) string {
 // the kernel (0) and launchd (1).
 func systemPID(pid uint32) bool { return pid <= 1 }
 
+// coreImages are macOS's own processes the screen, the sign-in or the whole
+// system stops with: never frozen or ended, whatever tree they're found in.
+// (Windows' version, PC round 4: csrss, winlogon and dwm were frozen with a
+// hidden Edge that had a reused parent number. A macOS parent number is
+// always the live parent, so no tree should ever reach these: this is the
+// last line, should one ever do.)
+var coreImages = map[string]bool{"launchd": true, "kernel_task": true, "WindowServer": true, "loginwindow": true,
+	"opendirectoryd": true, "securityd": true, "configd": true, "notifyd": true, "logd": true, "coreservicesd": true,
+	"diskarbitrationd": true, "fseventsd": true, "SecurityAgent": true}
+
+// coreImage: img is one of coreImages, from the sealed system volume.
+func coreImage(img string) bool {
+	if !coreImages[filepath.Base(img)] {
+		return false
+	}
+	for _, d := range []string{"/System/", "/sbin/", "/usr/sbin/", "/usr/libexec/"} {
+		if strings.HasPrefix(img, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// coreProcess reports whether pid is launchd, the kernel, or one of
+// coreImages: ABA never freezes or ends one.
+func coreProcess(pid uint32) bool {
+	if systemPID(pid) {
+		return true
+	}
+	buf := make([]byte, 4*maxPath)
+	if _, err := procInfo(procInfoCallPidinfo, int(pid), procPidPathInfo, 0, buf); err != nil {
+		return false
+	}
+	return coreImage(cstring(buf))
+}
+
 // ---- who a process runs as ----
 
 func uidOf(pid uint32) (uint32, error) {
@@ -287,6 +373,13 @@ func UserID(pid uint32) (string, error) {
 		return "", err
 	}
 	return strconv.FormatUint(uint64(uid), 10), nil
+}
+
+// ServiceProcess reports whether pid runs as root or another system
+// account, not as a person. false when it can't be told.
+func ServiceProcess(pid uint32) bool {
+	u, err := UserID(pid)
+	return err == nil && ServiceAccount(u)
 }
 
 // ServiceAccount reports whether the account with this ID is one that system
@@ -356,6 +449,9 @@ type RecentProcess struct {
 	PID   uint32
 	PPID  uint32
 	Image string
+	// Start is when it started, as CreateTime gives it (0: not known): how
+	// ABA's record of process starts knows it once it has exited.
+	Start int64
 	Args  []string
 	Cwd   string
 	Stdin string
@@ -364,7 +460,12 @@ type RecentProcess struct {
 	TeamID   string // the developer's team ("" for Apple's and unsigned code)
 	SignID   string
 	CSFlags  uint32
-	at       time.Time
+	// CDHash is the running code's fingerprint (hex), Signing that the
+	// signing facts above are the kernel's (a process seen only in a list
+	// of what runs has none).
+	CDHash  string
+	Signing bool
+	at      time.Time
 }
 
 const recentFor = 2 * time.Minute
@@ -380,6 +481,7 @@ func Remember(p RecentProcess) {
 		return
 	}
 	p.at = time.Now()
+	p.Args = RedactSecrets(p.Args)
 	recentMu.Lock()
 	defer recentMu.Unlock()
 	if len(recent) > 4096 {
@@ -403,8 +505,53 @@ func Remember(p RecentProcess) {
 		if p.PPID == 0 {
 			p.PPID = old.PPID
 		}
+		if p.Start == 0 {
+			p.Start = old.Start
+		}
 	}
 	recent[p.PID] = p
+}
+
+// KeepSeen keeps what was seen of every process in snap (what runs now) for
+// as long as it runs, and adds the ones not seen yet: those that started
+// before the service did, with their arguments and folder read now. Without
+// it, what was seen of a script host went after recentFor, or with a
+// restart of the service: a script that read a bait through a command and
+// quit at once (sh -c "sleep 45; cat bait" from a .command file) was put down
+// to the command alone, "cat, which had finished before ABA could see what
+// started it", instead of the script (test 2026-12-14, two restarts).
+func KeepSeen(snap map[uint32]Entry) {
+	now := time.Now()
+	var unseen []Entry
+	recentMu.Lock()
+	for pid, e := range snap {
+		if pid <= 1 || e.CreateTime == 0 {
+			continue
+		}
+		if r, ok := recent[pid]; ok && (r.Start == 0 || r.Start == e.CreateTime) {
+			r.at = now
+			recent[pid] = r
+			continue
+		}
+		e.PID = pid
+		unseen = append(unseen, e)
+	}
+	recentMu.Unlock()
+	// (Outside the lock: FullExe asks Recent for a program whose path
+	// can't be read, and Recent takes the lock. Inside it, that deadlocked
+	// the bait watch for good: test 2026-12-14, after the 0.12.3 update.)
+	for _, e := range unseen {
+		p := RecentProcess{PID: e.PID, PPID: e.PPID, Image: FullExe(e), Start: e.CreateTime}
+		if args, err := Args(p.PID); err == nil {
+			p.Args = args
+		}
+		p.Cwd = Cwd(p.PID)
+		// (Still the same process: its number wasn't given to another
+		// while its arguments were read.)
+		if ct, err := CreateTime(p.PID); err == nil && ct == p.Start {
+			Remember(p)
+		}
+	}
 }
 
 // Recent returns what was seen of pid lately. While pid is running, only if
@@ -437,7 +584,7 @@ var (
 
 // Suspend freezes a process with pid_suspend: only root can let it run again.
 func Suspend(pid uint32) error {
-	if systemPID(pid) || pid == uint32(os.Getpid()) {
+	if coreProcess(pid) || Protected(pid) {
 		return fmt.Errorf("refusing to freeze pid %d", pid)
 	}
 	ct, err := CreateTime(pid)
@@ -478,7 +625,7 @@ func Resume(pid uint32) error {
 // to die, so it's told to die first and then let go: the kill is the first
 // thing it does.
 func Kill(pid uint32) error {
-	if systemPID(pid) || pid == uint32(os.Getpid()) {
+	if coreProcess(pid) || pid == uint32(os.Getpid()) || testsKeepOff(pid) {
 		return fmt.Errorf("refusing to kill pid %d", pid)
 	}
 	if err := unix.Kill(int(pid), unix.SIGKILL); err != nil {
@@ -569,6 +716,10 @@ func Connections(pids []uint32) ([]Conn, error) {
 	if len(pids) == 0 {
 		return nil, nil
 	}
+	// From the kernel, no program started; lsof only if that fails.
+	if cs, err := connectionsNative(pids); err == nil {
+		return cs, nil
+	}
 	list := make([]string, len(pids))
 	for i, p := range pids {
 		list[i] = strconv.FormatUint(uint64(p), 10)
@@ -627,3 +778,23 @@ func SideLoaded(pid uint32, image string, signed func(path string) bool) (lib st
 
 // WorkingDir is the folder a process runs in, where the system shows it.
 func WorkingDir(pid uint32) string { return "" }
+
+// Siblings: only Windows has the loaders that hollow out programs and exit
+// (see siblingsIn); elsewhere there is nothing to add.
+func Siblings(pid uint32, within time.Duration) []Ancestor { return nil }
+
+// HeldNow reports whether this process holds pid frozen right now.
+func HeldNow(pid uint32) bool {
+	ct, err := CreateTime(pid)
+	if err != nil {
+		return false
+	}
+	holdMu.Lock()
+	defer holdMu.Unlock()
+	_, ok := holds[HoldName(pid, ct)]
+	return ok
+}
+
+// CodePutIn: macOS has no look inside a running app's memory here (see
+// InjectedCode).
+func CodePutIn(pid uint32, image string) (detail string, found bool) { return "", false }

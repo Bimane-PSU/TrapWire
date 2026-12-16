@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,24 @@ func TestSelfInfo(t *testing.T) {
 	}
 }
 
+// waitForPing waits until ping.exe is running somewhere under pid. A fixed
+// pause wasn't always enough on a busy GitHub machine: cmd hadn't started
+// ping yet, and the tree had only cmd in it.
+func waitForPing(t *testing.T, pid uint32) {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if snap, err := Snapshot(); err == nil {
+			for _, p := range Tree(snap, pid) {
+				if strings.EqualFold(snap[p].Exe, "ping.exe") {
+					return
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("ping.exe never started under cmd.exe")
+}
+
 func TestSuspendResumeKillTree(t *testing.T) {
 	// parent cmd that spawns a long-running child
 	cmd := exec.Command("cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul")
@@ -37,7 +56,7 @@ func TestSuspendResumeKillTree(t *testing.T) {
 	}
 	defer cmd.Process.Kill()
 	pid := uint32(cmd.Process.Pid)
-	time.Sleep(500 * time.Millisecond)
+	waitForPing(t, pid)
 
 	frozen, err := SuspendTree(pid)
 	if err != nil || len(frozen) < 2 {
@@ -55,6 +74,39 @@ func TestSuspendResumeKillTree(t *testing.T) {
 	for _, p := range frozen {
 		if Alive(p, 0) {
 			t.Fatalf("pid %d still alive after KillTree", p)
+		}
+	}
+}
+
+// A stealer that starts a genuine, signed program and works through it (test:
+// Arechclient2 starts a hidden Chrome, which starts its own crash handler):
+// freezing the stealer freezes that program and what it started too,
+// signature or not.
+func TestSuspendTreeTakesSignedChildrenAndGrandchildren(t *testing.T) {
+	cmd := exec.Command("cmd.exe", "/c", "cmd.exe", "/c", "ping", "-n", "30", "127.0.0.1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer KillTree(uint32(cmd.Process.Pid))
+	pid := uint32(cmd.Process.Pid)
+	waitForPing(t, pid)
+
+	frozen, err := SuspendTree(pid)
+	defer func() {
+		for _, p := range frozen {
+			Resume(p)
+		}
+	}()
+	if err != nil || len(frozen) < 3 {
+		t.Fatalf("SuspendTree = %v, %v (want the reader, the signed program it started and that one's child)", frozen, err)
+	}
+	snap, err := Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range Tree(snap, pid) {
+		if !slices.Contains(frozen, p) {
+			t.Fatalf("pid %d (%s) in the reader's tree was left running; frozen %v", p, snap[p].Exe, frozen)
 		}
 	}
 }

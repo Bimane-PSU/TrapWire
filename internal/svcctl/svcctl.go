@@ -7,6 +7,16 @@
 // macOS.
 package svcctl
 
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/config"
+)
+
 // State is a human-readable service state.
 type State string
 
@@ -31,3 +41,64 @@ const (
 	// through the CLI), so let go of the holds on them.
 	Released
 )
+
+// firstArg is the program a command line starts: its first word, or the
+// quoted part if it begins with a quote ("C:\Program Files\x.exe" service run).
+func firstArg(cmd string) string {
+	cmd = strings.TrimSpace(cmd)
+	if strings.HasPrefix(cmd, `"`) {
+		if i := strings.Index(cmd[1:], `"`); i >= 0 {
+			return cmd[1 : 1+i]
+		}
+		return strings.TrimPrefix(cmd, `"`)
+	}
+	if i := strings.IndexAny(cmd, " \t"); i >= 0 {
+		return cmd[:i]
+	}
+	return cmd
+}
+
+// expectStop notes, before ABA stops its own service, who asked (package
+// offwatch says nothing about ABA's own stops: an update, Setup, a repair,
+// uninstalling). A variable: tests stand in for the state file.
+var expectStop = config.ExpectStop
+
+// ErrStillStarting is Start's answer when the service was started but is
+// still getting ready at the end of the wait (a slow PC: an old disk, an
+// antivirus scanning the new files). It isn't a failure: the service is
+// installed, set to start with the system, and finishes starting by itself.
+var ErrStillStarting = errors.New("ABA is still starting; it finishes by itself in a moment")
+
+// StartWait is how long Start waits for the service to be running. A fast PC
+// loses nothing (it polls); a slow one gets ErrStillStarting, not an error.
+const StartWait = 120 * time.Second
+
+// Stop stops the service and waits until it's gone (no service: nothing to
+// do): a stop ABA asks for itself.
+func Stop() error { return StopFor(config.StopByABA) }
+
+// StopFor is Stop, noting who asked: config.StopByPerson for `aba stop`.
+func StopFor(why string) error {
+	if st, _ := Status(); st != NotInstalled && st != Stopped {
+		expectStop(why)
+	}
+	return stop()
+}
+
+// Startable says why the service couldn't be started again if it were
+// stopped now (nil: it could): set not to start at all, or its program
+// missing. `aba service restart` looks first, so it never stops ABA it
+// can't start again.
+func Startable() error {
+	if err := startBlocked(); err != nil {
+		return err
+	}
+	p, err := Program()
+	if err != nil || p == "" {
+		return nil // can't tell: the start itself will say
+	}
+	if _, err := os.Stat(p); err != nil {
+		return fmt.Errorf("its program is missing (%s)", p)
+	}
+	return nil
+}

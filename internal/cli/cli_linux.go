@@ -21,16 +21,23 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/ui"
 )
 
+// elevated reports whether this process is root (a variable for the
+// tests: the check alone, run as anyone).
+var elevated = func() bool { return os.Geteuid() == 0 }
+
 // requireAdmin returns nil if this process is root. Otherwise, at a terminal,
 // it runs the same command again through sudo (which asks for the password
 // there), waits for it and returns errRelaunched; without a terminal it says
 // how to.
 func requireAdmin() error {
-	if os.Geteuid() == 0 {
+	if elevated() {
 		// What root creates from here on (the program's folder, the link on
 		// the PATH) has to be usable by everyone, whatever root's own umask is.
 		unix.Umask(0o022)
 		return nil
+	}
+	if yesMode {
+		return errNeedsAdmin
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -38,6 +45,9 @@ func requireAdmin() error {
 	}
 	sudo, lerr := exec.LookPath("sudo")
 	if lerr != nil || !term.IsTerminal(int(os.Stdin.Fd())) {
+		if publicInvocation() {
+			return errPublicNeedsAdmin
+		}
 		return fmt.Errorf("this needs root: run it as `sudo %s`", filepath.Base(os.Args[0])+argsText())
 	}
 	fmt.Println()
@@ -78,12 +88,18 @@ type testReader struct {
 	Path string
 	PID  uint32
 	As   string // how it was started
+	gate *os.File
 	cmd  *exec.Cmd
 }
 
 // startTestReader writes a copy of this program (self) into the temp folder
 // and starts it as `test-reader <target>`, as the protected user.
 func startTestReader(self []byte, target string) (*testReader, error) {
+	return startTestCopyEnv(self, nil, "test-reader", "--registered", "--", target)
+}
+
+// startTestCopyEnv runs a test reader with the given environment.
+func startTestCopyEnv(self []byte, env []string, args ...string) (*testReader, error) {
 	var who config.UserInfo
 	if cfg, err := config.LoadConfig(); err == nil {
 		who = cfg.User
@@ -94,7 +110,7 @@ func startTestReader(self []byte, target string) (*testReader, error) {
 	}
 	uid, err := strconv.ParseUint(who.SID, 10, 32)
 	if err != nil || uid == 0 {
-		return nil, fmt.Errorf("can't tell which account to run the fake stealer as")
+		return nil, fmt.Errorf("can't tell which account to run the harmless fake as")
 	}
 	gid := uid
 	if u, err := user.LookupId(who.SID); err == nil {
@@ -133,25 +149,43 @@ func startTestReader(self []byte, target string) (*testReader, error) {
 			errs = append(errs, werr.Error())
 			continue
 		}
-		cmd := exec.Command(path, "test-reader", target)
+		cmd := exec.Command(path, args...)
 		cmd.Dir = "/"
 		cmd.Env = []string{"HOME=" + who.Profile, "USER=" + who.Name, "LOGNAME=" + who.Name, "PATH=/usr/local/bin:/usr/bin:/bin"}
+		cmd.Env = append(cmd.Env, env...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if os.Geteuid() == 0 {
 			cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{uint32(gid)}}
 		}
+		var gate *os.File
+		if len(args) >= 2 && args[0] == "test-reader" && args[1] == "--registered" {
+			in, out, err := os.Pipe()
+			if err != nil {
+				os.Remove(path)
+				return nil, err
+			}
+			defer in.Close()
+			cmd.Stdin, gate = in, out
+		}
 		if err := cmd.Start(); err != nil {
+			if gate != nil {
+				gate.Close()
+			}
 			os.Remove(path)
 			errs = append(errs, fmt.Sprintf("start %s: %v", path, err))
 			continue
 		}
-		return &testReader{Path: path, PID: uint32(cmd.Process.Pid), As: "as " + who.Name, cmd: cmd}, nil
+		return &testReader{Path: path, PID: uint32(cmd.Process.Pid), As: "as " + who.Name, cmd: cmd, gate: gate}, nil
 	}
-	return nil, fmt.Errorf("start the fake stealer: %v", errs)
+	return nil, fmt.Errorf("start the harmless fake: %v", errs)
 }
 
 // Close ends the fake stealer (if it's still there) and deletes its file.
 func (r *testReader) Close() {
+	if r.gate != nil {
+		r.gate.Close()
+		r.gate = nil
+	}
 	if r.cmd != nil {
 		r.cmd.Process.Kill()
 		done := make(chan struct{})
@@ -167,3 +201,8 @@ func (r *testReader) Close() {
 
 // requireAdminQuietly is requireAdmin: sudo asks in this same terminal.
 func requireAdminQuietly(why string) error { return requireAdmin() }
+
+// installerUmask: what root installs from here on is usable by everyone
+// (programs 0755, folders 0755), as requireAdmin sets for `sudo aba ...`.
+// `aba update apply` is started by the service, whose umask is 077.
+func installerUmask() { unix.Umask(0o022) }

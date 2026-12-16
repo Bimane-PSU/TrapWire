@@ -2,16 +2,22 @@
 // private real-time session with a few providers enabled (only the events
 // asked for, filtered by Windows before they're written), read as they come.
 //
-// Only one session per process: the callbacks Windows calls are global.
+// A process may read more than one session at once (the network record's,
+// and the fast watch on your real data's): the callbacks Windows calls are
+// global, so each session being read is found by the number Windows hands
+// back with each event (EVENT_TRACE_LOGFILE.Context, as the record's
+// UserContext).
 package etw
 
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"testing"
 	"time"
 	"unsafe"
 
@@ -26,6 +32,7 @@ var (
 	procOpenTraceW       = advapi32.NewProc("OpenTraceW")
 	procProcessTrace     = advapi32.NewProc("ProcessTrace")
 	procCloseTrace       = advapi32.NewProc("CloseTrace")
+	procTraceQueryInfo   = advapi32.NewProc("TraceQueryInformation")
 	invalidProcessHandle = ^uint64(0)
 )
 
@@ -245,17 +252,67 @@ type Session struct {
 }
 
 var (
-	current  atomic.Pointer[Session]
+	// reading are the sessions being read, by the number each was given
+	// (copied on change, so the callbacks look up without a lock).
+	reading  atomic.Pointer[map[uintptr]*Session]
+	readMu   sync.Mutex
+	lastID   uintptr
 	onceCb   sync.Once
 	eventCb  uintptr
 	bufferCb uintptr
-	errBusy  = errors.New("another ETW session is already being read in this process")
+	errBusy  = errors.New("this ETW session is already being read")
 )
+
+// register makes s found by the callbacks under a number of its own.
+func register(s *Session) (uintptr, bool) {
+	readMu.Lock()
+	defer readMu.Unlock()
+	old := map[uintptr]*Session{}
+	if m := reading.Load(); m != nil {
+		old = *m
+	}
+	for _, x := range old {
+		if x == s {
+			return 0, false
+		}
+	}
+	lastID++
+	m := make(map[uintptr]*Session, len(old)+1)
+	for k, v := range old {
+		m[k] = v
+	}
+	m[lastID] = s
+	reading.Store(&m)
+	return lastID, true
+}
+
+func unregister(id uintptr) {
+	readMu.Lock()
+	defer readMu.Unlock()
+	old := reading.Load()
+	if old == nil {
+		return
+	}
+	m := make(map[uintptr]*Session, len(*old))
+	for k, v := range *old {
+		if k != id {
+			m[k] = v
+		}
+	}
+	reading.Store(&m)
+}
+
+func sessionOf(id uintptr) *Session {
+	if m := reading.Load(); m != nil {
+		return (*m)[id]
+	}
+	return nil
+}
 
 func callbacks() {
 	onceCb.Do(func() {
 		eventCb = syscall.NewCallback(func(e *EventRecord) uintptr {
-			s := current.Load()
+			s := sessionOf(e.UserContext)
 			if s == nil {
 				return 0
 			}
@@ -271,7 +328,7 @@ func callbacks() {
 			return 0
 		})
 		bufferCb = syscall.NewCallback(func(l *eventTraceLogfile) uintptr {
-			if s := current.Load(); s != nil {
+			if s := sessionOf(l.Context); s != nil {
 				s.buffers.Add(1)
 			}
 			return 1
@@ -296,28 +353,81 @@ func control(handle uint64, name string, code uint32) (*propsBuf, error) {
 // killed before it could stop it): sessions outlive the process that started
 // them.
 func StopByName(name string) error {
-	_, err := control(0, name, controlStop)
+	_, err := control(0, ownName(name), controlStop)
 	if errors.Is(err, windows.ERROR_WMI_INSTANCE_NOT_FOUND) {
 		return nil
 	}
 	return err
 }
 
+// FlushMillis, when set before Start, is how often (in milliseconds)
+// Windows hands over the events it has, instead of once a second: a
+// process start heard within that, not up to a second later.
+var FlushMillis uint32
+
+// eventTraceUseMsFlushTimer: FlushTimer is in milliseconds (Windows 8+).
+const eventTraceUseMsFlushTimer = 0x00000010
+
+// Options are a session's buffers and how often Windows hands them over
+// (zero: the defaults Start uses).
+type Options struct {
+	FlushMillis uint32 // 0: FlushMillis, or once a second
+	BufferKB    uint32 // 0: 64
+	MinBuffers  uint32 // 0: 4
+	MaxBuffers  uint32 // 0: 64
+	// KernelFlags, when set, makes it a session in system-logger mode with
+	// these of the kernel's own event groups (EVENT_TRACE_FLAG_*) on: only
+	// the kernel writes to such a session (no program can add an event of
+	// its own to it), and only an administrator can start one. Providers
+	// are then usually none.
+	KernelFlags uint32
+}
+
+// EVENT_TRACE_SYSTEM_LOGGER_MODE and EVENT_TRACE_FLAG_PROCESS.
+const (
+	eventTraceSystemLoggerMode = 0x02000000
+	// FlagProcess is the kernel's process start and end events.
+	FlagProcess = 0x00000001
+)
+
+// ownName is the name a session really gets. In tests (only) it's one of
+// the test program's own: sessions are machine-wide, and starting one stops
+// any running under its name, so a test run on a PC with ABA installed
+// stopped the installed service's own (the test, 2026-12-10: the fast watch
+// test stopped the service's "ABA Real Data Watch").
+func ownName(name string) string {
+	if testing.Testing() {
+		return fmt.Sprintf("%s (test %d)", name, os.Getpid())
+	}
+	return name
+}
+
 // Start starts a real-time session named name with providers enabled.
 func Start(name string, providers []Provider) (*Session, error) {
-	if current.Load() != nil {
-		return nil, errBusy
-	}
+	return StartWith(name, providers, Options{})
+}
+
+// StartWith is Start with buffers and a flush timer of the session's own.
+func StartWith(name string, providers []Provider, o Options) (*Session, error) {
 	callbacks()
 	StopByName(name)
+	name = ownName(name)
 	b := newProps()
 	b.p.Wnode.Flags = wnodeFlagTracedGUID
 	b.p.Wnode.ClientContext = clientContextSystemTime
-	b.p.BufferSize = 64 // KB
-	b.p.MinimumBuffers = 4
-	b.p.MaximumBuffers = 64
+	b.p.BufferSize = orDefault(o.BufferKB, 64) // KB
+	b.p.MinimumBuffers = orDefault(o.MinBuffers, 4)
+	b.p.MaximumBuffers = orDefault(o.MaxBuffers, 64)
 	b.p.LogFileMode = eventTraceRealTimeMode
 	b.p.FlushTimer = 1 // seconds
+	if ms := orDefault(o.FlushMillis, FlushMillis); ms > 0 {
+		b.p.LogFileMode |= eventTraceUseMsFlushTimer
+		b.p.FlushTimer = ms
+	}
+	if o.KernelFlags != 0 {
+		b.p.LogFileMode |= eventTraceSystemLoggerMode
+		b.p.EnableFlags = o.KernelFlags
+	}
 	if g, err := windows.GenerateGUID(); err == nil {
 		b.p.Wnode.GUID = g
 	}
@@ -338,6 +448,11 @@ func Start(name string, providers []Provider) (*Session, error) {
 	}
 	return s, nil
 }
+
+// Enable enables p in the running session again with what p says now (its
+// events, level and keywords replace what it had): how a part of ABA asks
+// for more of a provider's events, or fewer, without a new session.
+func (s *Session) Enable(p Provider) error { return s.enable(p) }
 
 func (s *Session) enable(p Provider) error {
 	params := enableParameters{Version: 2}
@@ -366,10 +481,11 @@ func (s *Session) enable(p Provider) error {
 // Read reads the session's events until it's stopped, calling OnEvent for
 // each. It blocks.
 func (s *Session) Read() error {
-	if !current.CompareAndSwap(nil, s) {
+	id, ok := register(s)
+	if !ok {
 		return errBusy
 	}
-	defer current.CompareAndSwap(s, nil)
+	defer unregister(id)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	n, err := windows.UTF16PtrFromString(s.name)
@@ -377,7 +493,7 @@ func (s *Session) Read() error {
 		return err
 	}
 	lf := &eventTraceLogfile{LoggerName: n, ProcessTraceMode: processTraceRealTime | processTraceEventRecord,
-		EventRecordCallback: eventCb, BufferCallback: bufferCb}
+		EventRecordCallback: eventCb, BufferCallback: bufferCb, Context: id}
 	r, _, e := procOpenTraceW.Call(uintptr(unsafe.Pointer(lf)))
 	h := uint64(r)
 	if h == invalidProcessHandle {
@@ -411,6 +527,35 @@ func (s *Session) Losses() (events, buffers uint32, err error) {
 		return 0, 0, err
 	}
 	return b.p.EventsLost, b.p.RealTimeBuffersLost + b.p.LogBuffersLost, nil
+}
+
+// KernelFlags says which of the kernel's event groups a system-logger
+// session gets now (they can be changed while it runs). Asked with
+// TraceQueryInformation (TraceSystemTraceEnableFlagsInfo: the group mask,
+// whose first word holds the EVENT_TRACE_FLAG_* bits), else with a
+// ControlTrace query's EnableFlags.
+func (s *Session) KernelFlags() (uint32, error) {
+	const traceSystemTraceEnableFlagsInfo = 4
+	var mask [8]uint32
+	var got uint32
+	if procTraceQueryInfo.Find() == nil {
+		r, _, _ := procTraceQueryInfo.Call(uintptr(s.handle), traceSystemTraceEnableFlagsInfo, uintptr(unsafe.Pointer(&mask[0])), unsafe.Sizeof(mask), uintptr(unsafe.Pointer(&got)))
+		if r == 0 && got >= 4 {
+			return mask[0], nil
+		}
+	}
+	b, err := control(s.handle, s.name, controlQuery)
+	if err != nil {
+		return 0, err
+	}
+	return b.p.EnableFlags, nil
+}
+
+func orDefault(v, d uint32) uint32 {
+	if v == 0 {
+		return d
+	}
+	return v
 }
 
 // Stop stops the session; Read returns.

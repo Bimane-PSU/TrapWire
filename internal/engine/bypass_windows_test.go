@@ -76,12 +76,15 @@ func TestABAsOwnProgramIsNoDisguise(t *testing.T) {
 	if !e.DecideInstant(101, discordBait) {
 		t.Fatal("even the installed aba.exe, when it isn't running as administrator")
 	}
-	// Running as administrator it's ABA's own tooling: nothing running as you can get inside that.
+	// Running as administrator it was let go as ABA's own tooling. Since
+	// round 2, 2026-12-14 (V03), only the service is: the installed aba.exe
+	// as administrator is judged like any program (here a warning), and the
+	// bait upkeep it asks for is done by the service.
 	e2, f2 := setup("balanced")
 	f2.elevated[200] = true
 	e2.HandleAccess(ev(200, `C:\Program Files\File Access Monitor\aba.exe`, desktopBait, 1))
-	if len(f2.saved) != 0 || len(f2.suspended) != 0 {
-		t.Fatalf("ABA's elevated tooling alerted: %+v", only(f2))
+	if a := only(f2); a == nil || strings.Contains(a.Summary, "disguise") {
+		t.Fatalf("ABA's program as administrator, not judged like any program: %+v", a)
 	}
 }
 
@@ -225,8 +228,8 @@ func TestOnlyTheInstalledAppRetiresItsDecoy(t *testing.T) {
 	e3, f3 := setup("balanced")
 	signed(f3, installed, "Discord Inc.")
 	e3.HandleAccess(ev(300, installed, discordBait, 1))
-	if a := only(f3); len(f3.retired) != 1 || a.Kind != alerts.KindDecoyRetired || a.Tier != config.TierWarn || len(f3.phone) != 1 {
-		t.Fatalf("genuine install: %+v retired=%v phone=%v", a, f3.retired, f3.phone)
+	if a := only(f3); len(f3.retired) != 1 || a.Kind != alerts.KindDecoyRetired || a.Tier != config.TierWarn || len(f3.desktop) != 1 {
+		t.Fatalf("genuine install: %+v retired=%v desktop=%v", a, f3.retired, f3.desktop)
 	}
 }
 
@@ -256,8 +259,10 @@ func TestSweepSplitOverSeveralProcesses(t *testing.T) {
 			t.Errorf("pid %d not frozen: %v", pid, f.suspended)
 		}
 	}
-	if len(f.blocked) != 3 {
-		t.Errorf("all three programs' internet should be cut: %v", f.blocked)
+	// They're Windows' own tools, every program's: frozen, never cut off
+	// the internet for everyone (sharedcut.go).
+	if len(f.blocked) != 0 {
+		t.Errorf("Windows' own tools cut off the internet for everyone: %v", f.blocked)
 	}
 	// Frozen mid-open as well.
 	e2, f2 := setup("balanced")
@@ -371,7 +376,7 @@ func TestEvasionSurvivesIntoTheEventLogPath(t *testing.T) {
 	signed(f, np, "Microsoft Windows")
 	e.NoteEvasion(100, "it opened the bait in a way that keeps Windows from pausing it")
 	e.HandleAccess(ev(100, np, desktopBait, 1))
-	if a := only(f); a == nil || a.Tier != config.TierCritical || len(a.Actions) != 0 || len(f.phone) != 1 {
+	if a := only(f); a == nil || a.Tier != config.TierCritical || len(a.Actions) != 0 {
 		t.Fatalf("%+v", a)
 	}
 }

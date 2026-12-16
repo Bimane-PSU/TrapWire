@@ -1,16 +1,19 @@
 package install
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/notify"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
@@ -105,16 +108,16 @@ func TestRegisterAppWritesTheEntryAndTheShortcut(t *testing.T) {
 	if !paths.Same(paths.Long(target), paths.Long(e.exe)) {
 		t.Errorf("the shortcut opens %s, want %s", target, e.exe)
 	}
-	// And "ABA reports" next to it, which runs `aba reports`.
-	target, err = shortcutTarget(filepath.Join(e.menuDir, "ABA reports.lnk"))
+	// And "ABA alerts" next to it, which runs `aba alerts`.
+	target, err = shortcutTarget(filepath.Join(e.menuDir, "ABA alerts.lnk"))
 	if err != nil {
-		t.Fatalf("the reports shortcut can't be read: %v", err)
+		t.Fatalf("the alerts shortcut can't be read: %v", err)
 	}
 	if !paths.Same(paths.Long(target), paths.Long(e.exe)) {
-		t.Errorf("the reports shortcut opens %s, want %s", target, e.exe)
+		t.Errorf("the alerts shortcut opens %s, want %s", target, e.exe)
 	}
-	if args, err := shortcutArgs(filepath.Join(e.menuDir, "ABA reports.lnk")); err != nil || args != "reports" {
-		t.Errorf("the reports shortcut runs aba with %q (%v), want \"reports\"", args, err)
+	if args, err := shortcutArgs(filepath.Join(e.menuDir, "ABA alerts.lnk")); err != nil || args != "alerts" {
+		t.Errorf("the alerts shortcut runs aba with %q (%v), want \"alerts\"", args, err)
 	}
 	if args, _ := shortcutArgs(e.shortcut()); args != "" {
 		t.Errorf("the main shortcut runs aba with %q, want nothing (the dashboard)", args)
@@ -187,7 +190,7 @@ func TestRefreshAppAfterAnUpdate(t *testing.T) {
 	}
 	k.SetStringValue("InstallDate", "20200102")
 	k.Close()
-	for _, lnk := range []string{e.shortcut(), e.reportsShortcut()} {
+	for _, lnk := range []string{e.shortcut(), e.alertsShortcut()} {
 		if err := os.Remove(lnk); err != nil {
 			t.Fatal(err)
 		}
@@ -203,14 +206,14 @@ func TestRefreshAppAfterAnUpdate(t *testing.T) {
 	if strs["InstallDate"] != "20200102" {
 		t.Errorf("InstallDate = %q: an update must not change it", strs["InstallDate"])
 	}
-	if exists(e.shortcut()) || exists(e.reportsShortcut()) {
+	if exists(e.shortcut()) || exists(e.alertsShortcut()) {
 		t.Error("an update put back a shortcut the owner had deleted")
 	}
 }
 
-func TestRefreshAppAddsTheReportsShortcutOnce(t *testing.T) {
-	// Listed by a version from before there were reports: an entry and the
-	// one shortcut, no reports shortcut and no note that it was ever made.
+func TestRefreshAppAddsTheAlertsShortcutOnce(t *testing.T) {
+	// Listed by a version from before there were alerts: an entry and the
+	// one shortcut, no alerts shortcut and no note that it was ever made.
 	e := testEntry(t)
 	if err := e.writeKey("v0.9.0"); err != nil {
 		t.Fatal(err)
@@ -221,21 +224,21 @@ func TestRefreshAppAddsTheReportsShortcutOnce(t *testing.T) {
 	if err := e.refresh("v0.10.0"); err != nil {
 		t.Fatal(err)
 	}
-	if !exists(e.reportsShortcut()) {
-		t.Fatal("the update didn't add the ABA reports shortcut")
+	if !exists(e.alertsShortcut()) {
+		t.Fatal("the update didn't add the ABA alerts shortcut")
 	}
 	if exists(e.shortcut()) {
 		t.Error("the update put back the main shortcut, which this install didn't have")
 	}
 	// Deleted by the owner afterwards: the next update leaves it deleted.
-	if err := os.Remove(e.reportsShortcut()); err != nil {
+	if err := os.Remove(e.alertsShortcut()); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.refresh("v0.10.1"); err != nil {
 		t.Fatal(err)
 	}
-	if exists(e.reportsShortcut()) {
-		t.Error("a second update put back the reports shortcut the owner had deleted")
+	if exists(e.alertsShortcut()) {
+		t.Error("a second update put back the alerts shortcut the owner had deleted")
 	}
 }
 
@@ -249,7 +252,7 @@ func TestRefreshAppGivesAnOlderInstallItsEntry(t *testing.T) {
 	if strs["DisplayVersion"] != "2.0.0" {
 		t.Errorf("DisplayVersion = %q, want 2.0.0", strs["DisplayVersion"])
 	}
-	if !exists(e.shortcut()) || !exists(e.reportsShortcut()) {
+	if !exists(e.shortcut()) || !exists(e.alertsShortcut()) {
 		t.Error("no Start menu shortcuts after the update")
 	}
 }
@@ -265,11 +268,81 @@ func TestUnregisterAppRemovesBoth(t *testing.T) {
 	if e.registered() {
 		t.Error("the Installed apps entry is still there")
 	}
-	if exists(e.shortcut()) || exists(e.reportsShortcut()) {
+	if exists(e.shortcut()) || exists(e.alertsShortcut()) {
 		t.Error("a Start menu shortcut is still there")
 	}
 	// Uninstalling something that was never listed (an older install) is not an error.
 	if err := e.unregister(); err != nil {
 		t.Errorf("second unregister: %v", err)
+	}
+}
+
+// ABA's notifications are named "ABA" with its gem: the key and the icon
+// next to aba.exe; unregister takes the key away. A failure is said, and
+// doesn't undo the rest.
+func TestRegisterToast(t *testing.T) {
+	e := testEntry(t)
+	e.toastKey = fmt.Sprintf(`Software\ABA-test-toast-%d`, os.Getpid())
+	e.linkKey = fmt.Sprintf(`Software\ABA-test-link-%d`, os.Getpid())
+	e.app = filepath.Join(e.dir, "aba-app.exe")
+	t.Cleanup(func() {
+		registry.DeleteKey(e.root, e.toastKey)
+		for _, k := range []string{`\shell\open\command`, `\shell\open`, `\shell`, ``} {
+			registry.DeleteKey(e.root, e.linkKey+k)
+		}
+	})
+	if err := e.register("v1.2.3"); err != nil {
+		t.Fatal(err)
+	}
+	// The link the notifications' buttons open starts the app with it, quoted.
+	if c, err := registry.OpenKey(e.root, e.linkKey+`\shell\open\command`, registry.QUERY_VALUE); err != nil {
+		t.Error(err)
+	} else {
+		cmd, _, _ := c.GetStringValue("")
+		c.Close()
+		if cmd != `"`+e.app+`" --toast "%1"` {
+			t.Errorf("link command %q", cmd)
+		}
+	}
+	// The pictures are next to aba.exe.
+	for name, want := range notify.ToastPictures() {
+		if b, err := os.ReadFile(filepath.Join(e.dir, name)); err != nil || !bytes.Equal(b, want) {
+			t.Errorf("picture %s: %v", name, err)
+		}
+	}
+	if len(notify.ToastPictures()) != 4 {
+		t.Errorf("%d pictures", len(notify.ToastPictures()))
+	}
+	k, err := registry.OpenKey(e.root, e.toastKey, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, _, _ := k.GetStringValue("DisplayName")
+	icon, _, _ := k.GetStringValue("IconUri")
+	k.Close()
+	if name != "ABA" || icon != filepath.Join(e.dir, ToastIconName) {
+		t.Errorf("DisplayName %q IconUri %q", name, icon)
+	}
+	if b, err := os.ReadFile(icon); err != nil || !bytes.Equal(b, toastIcon) {
+		t.Errorf("icon: %v", err)
+	}
+	if err := e.unregister(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.OpenKey(e.root, e.toastKey, registry.QUERY_VALUE); err == nil {
+		t.Error("the notifications' name is still there")
+	}
+	if _, err := registry.OpenKey(e.root, e.linkKey, registry.QUERY_VALUE); err == nil {
+		t.Error("the notifications' link is still there")
+	}
+	// The icon can't be written (a folder in its place): said, the entry stays.
+	os.Remove(icon)
+	os.Mkdir(icon, 0o755)
+	err = e.register("v1.2.3")
+	if err == nil || !strings.Contains(err.Error(), "naming ABA's notifications") {
+		t.Errorf("err = %v", err)
+	}
+	if !e.registered() {
+		t.Error("a notifications failure undid the entry")
 	}
 }

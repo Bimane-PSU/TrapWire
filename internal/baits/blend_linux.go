@@ -150,6 +150,11 @@ func asOwner(path string, fn func()) error {
 		fn()
 		return nil
 	}
+	return asIDs(uid, gid, path, fn)
+}
+
+// asIDs runs fn with the file rights of user uid and group gid (see asOwner).
+func asIDs(uid, gid uint32, path string, fn func()) error {
 	runtime.LockOSThread()
 	// (Not unlocked if the way back fails: Go then retires the thread instead
 	// of running other work on it.)
@@ -210,3 +215,8 @@ func rawSetGroups(gids []int) error {
 	runtime.KeepAlive(g)
 	return nil
 }
+
+// AsIDs runs fn with the file rights of user uid and group gid instead of
+// root's, on one thread only (see asOwner); what names the place, for errors.
+// Other packages use it to write into folders that belong to someone.
+func AsIDs(uid, gid uint32, what string, fn func()) error { return asIDs(uid, gid, what, fn) }

@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,19 +20,20 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/alerts"
 	"github.com/vulnix0x4/a-better-antivirus/internal/baits"
 	"github.com/vulnix0x4/a-better-antivirus/internal/classify"
-	"github.com/vulnix0x4/a-better-antivirus/internal/clipbait"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/doctor"
-	"github.com/vulnix0x4/a-better-antivirus/internal/engine"
 	"github.com/vulnix0x4/a-better-antivirus/internal/install"
 	"github.com/vulnix0x4/a-better-antivirus/internal/notify"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+	"github.com/vulnix0x4/a-better-antivirus/internal/people"
 	"github.com/vulnix0x4/a-better-antivirus/internal/platform"
 	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
-	"github.com/vulnix0x4/a-better-antivirus/internal/report"
+	"github.com/vulnix0x4/a-better-antivirus/internal/provenance"
 	"github.com/vulnix0x4/a-better-antivirus/internal/respond"
+	"github.com/vulnix0x4/a-better-antivirus/internal/streamer"
 	"github.com/vulnix0x4/a-better-antivirus/internal/svcctl"
 	"github.com/vulnix0x4/a-better-antivirus/internal/trust"
+	"github.com/vulnix0x4/a-better-antivirus/internal/trusted"
 	"github.com/vulnix0x4/a-better-antivirus/internal/ui"
 )
 
@@ -57,13 +58,26 @@ func alertsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// --all: the touches by programs ABA trusts too (no alert;
+			// package trusted), in a short section under the table.
+			touches := ""
+			if all {
+				if l, err := trusted.Load(trusted.File()); err == nil {
+					touches = trustedTouchLines(l, time.Now(), ui.Width())
+				}
+			}
 			if len(list) == 0 {
 				fmt.Println(ui.Dim.Render("No alerts yet. ") + ui.Hint("Try", "aba test"))
+				if touches != "" {
+					fmt.Print("\n" + touches)
+				}
 				return nil
 			}
 			fmt.Println(ui.AlertTable(list, ui.Width()))
+			if touches != "" {
+				fmt.Print("\n" + touches)
+			}
 			fmt.Println("\n" + ui.Hint("Details:", "aba alerts show <id>") + ui.Dim.Render("  (the last part of the ID is enough)"))
-			fmt.Println(ui.Hint("Full reports, in your web browser:", "aba reports") + ui.Dim.Render("  (also: "+report.Where+")"))
 			return nil
 		},
 	}
@@ -80,6 +94,7 @@ func alertsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			setDetails(a) // (--json: the whole alert, as `aba alerts json` prints it)
 			fmt.Print(ui.AlertDetail(a))
 			return nil
 		},
@@ -96,11 +111,13 @@ func alertsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			setDetails(a)
 			b, _ := json.MarshalIndent(a, "", "  ")
 			fmt.Println(string(b))
 			return nil
 		},
 	})
+	c.AddCommand(alertsDoneCmd())
 	return c
 }
 
@@ -154,13 +171,14 @@ func killCmd() *cobra.Command {
 			fmt.Println(ui.Dim.Render("Saving the evidence before ending it…"))
 			rep, err := respond.Kill(args[0])
 			printReport(rep)
+			logAnswer("Kill it", args[0], exeOf(args[0]), reportWords(rep, err))
 			return err
 		},
 	}
 }
 
 func resumeCmd() *cobra.Command {
-	var ignore bool
+	var ignore, always bool
 	c := &cobra.Command{
 		Use:   "resume <alert-id>",
 		Short: "Let it run again, without trusting it",
@@ -173,13 +191,35 @@ func resumeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if always {
+				// (The shared gate first, before the answer is saved, as
+				// every answer that lets a held program run: combine-e.)
+				if err := respond.LetRunGate(a); err != nil {
+					return err
+				}
+				// (Before it's let go: the service reads the record when it
+				// hears of the answer.)
+				if err := alwaysAllow(a); err != nil {
+					return err
+				}
+				if a.Verdict.Budget.Ask != "" && !a.Did(config.ActionFreeze) {
+					// (A scheduled job's question, told but not held:
+					// nothing to let go.)
+					fmt.Println("Always allowed: ABA asks again only if it changes.")
+					return nil
+				}
+			}
 			rep, err := respond.Resume(a.ID)
 			printReport(rep)
+			logAnswer("Let it run", a.ID, answerName(a), reportWords(rep, err)+"; nothing trusted")
 			if err != nil {
 				return err
 			}
 			if a.Process == nil || a.Process.Image == "" {
 				return nil
+			}
+			if ignore || (!yesMode && ui.IsTTY()) {
+				a = withFingerprint(a)
 			}
 			rule, why := trust.Rule(a)
 			if why != "" {
@@ -188,68 +228,252 @@ func resumeCmd() *cobra.Command {
 				}
 				return nil
 			}
-			if !ignore && ui.IsTTY() {
+			if !ignore && !yesMode && ui.IsTTY() {
 				huh.NewConfirm().Title("Trust " + a.ExeName() + " from now on?").
 					Description(rule.Path + "\n" + trust.Describe(rule, baitNames())).
 					Affirmative("Yes").Negative("No").Value(&ignore).WithTheme(theme()).Run()
 			}
 			if ignore {
+				logAnswer("Trust it too", a.ID, answerName(a), remembered(rule))
 				return addIgnore(rule)
 			}
 			return nil
 		},
 	}
 	c.Flags().BoolVar(&ignore, "ignore", false, "also add an ignore rule for this program")
+	c.Flags().BoolVar(&always, "always", false, "a held read: always allow this program to read the stores the alert names")
 	return c
+}
+
+// alwaysAllow records "Always allow this program for these stores" for the
+// held read a (its Budget mark): that program, by its file, on the stores
+// the alert named, from now on (the engine's budget.go).
+func alwaysAllow(a *alerts.Alert) error {
+	b := a.Verdict.Budget
+	if b == nil || b.Lineage == "" || b.Image == "" || len(b.Units) == 0 {
+		return fmt.Errorf("alert %s isn't a held read: there's nothing to always allow", alerts.ShortID(a.ID))
+	}
+	if !b.AlwaysOffered() {
+		return fmt.Errorf("alert %s can only be let run once: it wasn't a command you typed", alerts.ShortID(a.ID))
+	}
+	err := config.UpdateState(func(st *config.State) error {
+		st.NoteBudgetAlways(config.BudgetAlways{Lineage: b.Lineage, Image: b.Image, Prog: b.AllowProg(), Read: append([]string(nil), b.Read...),
+			Units: append([]string(nil), b.Units...), AlertID: a.ID, At: time.Now()})
+		return nil
+	})
+	if err == nil {
+		logAnswer("Always allow this program for these stores", a.ID, answerName(a), b.Image+" on "+strings.Join(b.Read, ", "))
+	}
+	return err
 }
 
 // trustCmd is the one-click "it's mine" from an alert: undo anything done to
 // the program and stop alerting on it. The rule is as narrow as possible (see
 // package trust): only the baits it read, pinned to its publisher, its exact
-// file if unsigned, or its exact command line if it's a script host.
+// file if unsigned, or its exact command line if it's a script host. Given
+// several alerts (the app's History, ticked), each gets the rule it would
+// get alone, and the ones that can't be trusted for good are skipped.
 func trustCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "trust <alert-id>",
-		Short: "It's yours: undo everything, stop alerting about it",
-		Args:  cobra.ExactArgs(1),
+	var once, bulk, scanner bool
+	var confirm string
+	var periods []string
+	c := &cobra.Command{
+		Use:     "trust <alert-id> [<alert-id>…]",
+		Short:   "It's yours: undo everything, stop alerting about it",
+		Example: "  aba trust 7f3a\n  aba trust 7f3a 91bc 0d2e",
+		Args:    cobra.RangeArgs(1, maxTrustAtOnce),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireAdmin(); err != nil {
 				return err
+			}
+			if scanner {
+				if bulk || once || len(periods) != 0 || len(args) != 1 || cmd.Flags().Changed("confirm") {
+					return exitf("--scanner is for one alert, on its own")
+				}
+				return trustScanner(args[0])
+			}
+			if bulk || cmd.Flags().Changed("confirm") {
+				if !bulk || once || len(periods) != 0 {
+					return errBulkReview
+				}
+				return reviewedBulk(args, confirm)
+			}
+			period, err := trustPeriod(args, once, periods)
+			if err != nil {
+				return err
+			}
+			if period != "" {
+				return trustTimed(args[0], period)
+			}
+			if len(args) > 1 {
+				if once {
+					return exitf("--once is for one alert: `aba resume <alert-id>` lets each run again without trusting it")
+				}
+				return trustSeveral(args)
 			}
 			a, err := alerts.Load(args[0])
 			if err != nil {
 				return err
 			}
-			if a.Process == nil || a.Process.Image == "" {
-				return exitf("alert %s has no program to trust", a.ID)
-			}
-			rep, err := respond.Resume(a.ID)
-			printReport(rep)
-			if err != nil {
-				return err
-			}
-			rule, why := trust.Rule(a)
-			if why != "" {
-				// Like `aba resume`: what ABA did is undone this once, and
-				// nothing is trusted.
-				note, said := "you said it was yours (not trusted permanently)", "Unfrozen this once, not trusted permanently: "+why+"."
-				switch {
-				case a.Verdict.KeepRunning:
-					b := alerts.BrowserName(a.ExeName())
-					note = "you gave " + b + " its internet back (nothing trusted)"
-					said = "Nothing was trusted (" + why + "). " + b + "'s internet is back, the same as `aba resume " + a.ID + "`."
-				case a.Verdict.Host:
-					note = "let run again by you (nothing trusted)"
-					said = "Nothing was trusted (" + why + "). What ABA froze or cut off for this alert runs again, the same as `aba resume " + a.ID + "`."
-				}
-				alerts.Update(a.ID, func(x *alerts.Alert) { x.Status, x.Note = "resolved", note })
-				fmt.Println(ui.Warn.Render(said))
-				return nil
-			}
-			alerts.Update(a.ID, func(x *alerts.Alert) { x.Status, x.Note = "resolved", "you trusted this program" })
-			return addIgnore(rule)
+			return trustOne(a, once)
 		},
 	}
+	c.Flags().BoolVar(&bulk, "bulk", false, "review permanent approvals for exact alert IDs, including one selection")
+	c.Flags().StringVar(&confirm, "confirm", "", "save the approvals shown by --bulk with this review digest")
+	c.Flags().StringArrayVar(&periods, "for", nil, "trust one open catch for 10m, 1h or until computer restart (restart). All end at restart")
+	c.Flags().BoolVar(&once, "once", false, "undo what ABA did this once, and trust nothing")
+	c.Flags().BoolVar(&scanner, "scanner", false, "this is my virus scanner: let it read baits during a scan, nothing more")
+	return c
+}
+
+// loadAlert, saveIgnore and resumeAlert are the steps of an answer (tests
+// stand in for them).
+var (
+	loadAlert   = alerts.Load
+	saveIgnore  = addIgnore
+	resumeAlert = respond.ResumeNoted
+)
+
+// trustOne is "It's mine" on alert a (once: this once, trusting nothing).
+// While someone is connected through a remote session it's refused before
+// anything is saved (round 6: the rule was saved first, and stayed when
+// the resume was refused).
+func trustOne(a *alerts.Alert, once bool) error {
+	if err := respond.RefuseWhileConnected(a); err != nil {
+		return err
+	}
+	if a.Process == nil || a.Process.Image == "" {
+		return exitf("alert %s has no program to trust", a.ID)
+	}
+	// It was "Not mine" before: trusting never reverses that cleanup
+	// on its own (putting a file back, unblocking, turning an entry
+	// back on). That is its own reviewed decision.
+	if err := checkPriorActions(a); err != nil {
+		return err
+	}
+	// (The popup and the app said "for good" by trust.ForGood, and pass
+	// --once when they said "this once": the same answer here.)
+	if trust.ForGood(a) {
+		a = withFingerprint(a)
+	}
+	rule, why := trust.Rule(a)
+	if once && why == "" {
+		why = "you said to let it run this once"
+	}
+	// What you said is remembered first, then the program runs
+	// again: never the other way round (a backup let go before its
+	// rule was in force was frozen again at its very next file). The
+	// rest of this run is covered either way (respond.Resume).
+	if why == "" {
+		if err := saveIgnore(rule); err != nil {
+			return err
+		}
+	}
+	// (What the alert is to say is saved with the resume, in one write:
+	// see respond.ResumeNoted.)
+	note, said := "you trusted this program", ""
+	if why != "" {
+		// Like `aba resume`: what ABA did is undone this once, and
+		// nothing is trusted.
+		note, said = "you said it was yours (not trusted permanently)", "Unfrozen this once, not trusted permanently: "+why+"."
+		switch {
+		case a.Verdict.KeepRunning:
+			b := alerts.BrowserName(a.ExeName())
+			note = "you gave " + b + " its internet back (nothing trusted)"
+			said = "Nothing was trusted (" + why + "). " + b + "'s internet is back, the same as `aba resume " + a.ID + "`."
+		case a.Verdict.Host:
+			note = "let run again by you (nothing trusted)"
+			said = "Nothing was trusted (" + why + "). What ABA froze or cut off for this alert runs again, the same as `aba resume " + a.ID + "`."
+		}
+	}
+	rep, err := resumeAlert(a.ID, note)
+	printReport(rep)
+	if err != nil {
+		return err
+	}
+	if why != "" {
+		fmt.Println(ui.Warn.Render(said))
+		logAnswer("It's mine", a.ID, answerName(a), reportWords(rep, nil)+"; nothing remembered: "+why)
+		return nil
+	}
+	logAnswer("It's mine", a.ID, answerName(a), reportWords(rep, nil)+"; "+remembered(rule))
+	return nil
+}
+
+// maxTrustAtOnce is the most alerts `aba trust` takes at once.
+const maxTrustAtOnce = 50
+
+// trustSeveral is `aba trust` with several alerts: each one that can be
+// trusted for good gets the rule it would get alone (trust.Several), and is
+// undone; the others are skipped, with why, and left as they are.
+func trustSeveral(ids []string) error {
+	var list []*alerts.Alert
+	seen := map[string]bool{}
+	for _, id := range ids {
+		a, err := loadAlert(id)
+		if err != nil {
+			return err
+		}
+		if seen[a.ID] {
+			continue
+		}
+		seen[a.ID] = true
+		if trust.ForGood(a) {
+			a = withFingerprint(a)
+		}
+		list = append(list, a)
+	}
+	// Refused while someone is connected, before anything is saved (round 6).
+	if err := respond.RefuseWhileConnected(list...); err != nil {
+		return err
+	}
+	rules, trusted, skipped := trust.Several(list)
+	// (Remembered first, then let go: see trustCmd.)
+	if len(rules) > 0 {
+		if err := addIgnore(rules...); err != nil {
+			return err
+		}
+	}
+	setDetails(map[string]any{"trusted": nonNilStrings(trusted), "skipped": append([]trust.Skipped{}, skipped...)})
+	return finishBulk(rules, trusted, skipped)
+}
+
+func finishBulk(rules []config.IgnoreRule, trusted []string, skipped []trust.Skipped) error {
+	for _, id := range trusted {
+		rep, err := respond.ResumeNoted(id, "you trusted this program")
+		if len(rep.Lines) > 0 || len(rep.Errors) > 0 {
+			printReport(rep)
+		}
+		if err != nil {
+			return err
+		}
+		for i, t := range trusted {
+			if t == id && i < len(rules) {
+				logAnswer("It's mine (several at once)", id, "", reportWords(rep, nil)+"; "+remembered(rules[i]))
+			}
+		}
+	}
+	for _, s := range skipped {
+		logAnswer("It's mine (several at once)", s.ID, s.Program, "skipped, nothing done: "+s.Why)
+	}
+	for _, s := range skipped {
+		name := s.Program
+		if name == "" {
+			name = "alert " + alerts.ShortID(s.ID)
+		}
+		fmt.Println(ui.Warn.Render("Skipped "+name+": "+s.Why+".") + " " + ui.Hint("To let it run this once:", "aba resume "+alerts.ShortID(s.ID)))
+	}
+	if len(rules) == 0 {
+		return exitf("nothing was trusted: none of these can be trusted for good")
+	}
+	return nil
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // baitNames maps bait IDs to their display names (best effort).
@@ -272,33 +496,8 @@ func addIgnore(rules ...config.IgnoreRule) error {
 	}
 	names := baitNames()
 	for _, r := range rules {
-		merged := false
-		for i, x := range cfg.Ignore {
-			if !x.SameProgram(r) {
-				continue
-			}
-			merged = true
-			if r.Tricks {
-				cfg.Ignore[i].Tricks = true
-			}
-			switch {
-			case len(x.Baits) == 0:
-			case len(r.Baits) == 0:
-				cfg.Ignore[i].Baits = nil
-			default:
-				for _, b := range r.Baits {
-					if !x.CoversBait(b) {
-						cfg.Ignore[i].Baits = append(cfg.Ignore[i].Baits, b)
-					}
-				}
-			}
-			fmt.Println(ui.Good.Render(ui.IconOK) + " trusting " + r.Path + ui.Dim.Render(" ("+trust.Describe(cfg.Ignore[i], names)+")"))
-			break
-		}
-		if !merged {
-			cfg.Ignore = append(cfg.Ignore, r)
-			fmt.Println(ui.Good.Render(ui.IconOK) + " trusting " + r.Path + ui.Dim.Render(" ("+trust.Describe(r, names)+")"))
-		}
+		i := mergeApproval(&cfg.Ignore, r)
+		fmt.Println(ui.Good.Render(ui.IconOK) + " trusting " + r.Path + ui.Dim.Render(" ("+trust.Describe(cfg.Ignore[i], names)+")"))
 	}
 	if err := config.SaveConfig(cfg); err != nil {
 		return err
@@ -312,18 +511,25 @@ func testCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "test",
 		Short: "Watch it catch a harmless fake stealer",
-		Long: "Copies ABA to your Temp folder (where stealers run from) and reads a bait with it.\n" +
-			"You'll see the detection, the freeze and the popup. The network is never touched during a test.",
+		Long: "Copies ABA to " + platform.TempFolder + " (where stealers run from) and reads a bait with it.\n" +
+			"You will see the detection, the freeze and the popup. The test program runs locally.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireAdmin(); err != nil {
 				return err
 			}
-			return runTest()
+			return reviewedTest("instant", runTest)
 		},
 	}
 }
 
-func runTest() error {
+// appInstalled: the desktop app is there (the service opens it on a catch,
+// where it can run; see service.openAlertWindow).
+var appInstalled = func() bool {
+	fi, err := os.Stat(paths.InstalledApp())
+	return err == nil && fi.Mode().IsRegular() && runtime.GOOS == "windows"
+}
+
+func runTest() (err error) {
 	if s, _ := svcctl.Status(); s != svcctl.Running {
 		return exitf("the service isn't running (%s); try `aba doctor --fix`", s)
 	}
@@ -331,25 +537,27 @@ func runTest() error {
 	if err != nil {
 		return err
 	}
-	target := ""
-	for _, pref := range []string{"desktop-passwords", "documents-passwords", "home-passwords"} {
-		if bs := st.Baits[pref]; bs != nil && bs.Status != "retired" && len(bs.Files) > 0 {
-			target = bs.Files[0].Path
-			break
-		}
+	cfg, err := config.LoadConfig()
+	if err != nil {
+		return err
 	}
-	if target == "" {
-		for _, bs := range st.Baits {
-			for _, f := range bs.Files {
-				if f.Audit && bs.Status != "retired" {
-					target = f.Path
-				}
-			}
-		}
-	}
+	st = st.WatchState(cfg)
+	u, _ := people.Current()
+	target := testBait(st, u.SID)
 	if target == "" {
 		return exitf("no active baits to test with")
 	}
+
+	version := st.ServiceVersion
+	if version == "" {
+		return exitf("the running service version is unknown; try again after it starts")
+	}
+	reserved, finish, err := reserveTest(version, false)
+	if err != nil {
+		return err
+	}
+	outcome := config.TestFailed
+	defer func() { err = errors.Join(err, finish(outcome)) }()
 
 	self, _ := os.Executable()
 	b, err := os.ReadFile(self)
@@ -368,74 +576,123 @@ func runTest() error {
 	fmt.Println()
 	fmt.Println(ui.Banner("safe test"))
 	fmt.Println()
-	fmt.Println(" " + ui.Plain.Render("A harmless copy of ABA in your Temp folder is about to read ") + ui.Bold.Render(baitName) + ui.Plain.Render(","))
+	fmt.Println(" " + ui.Plain.Render("A harmless copy of ABA in "+platform.TempFolder+" is about to read ") + ui.Bold.Render(baitName) + ui.Plain.Render(","))
 	fmt.Println(" " + ui.Plain.Render(words.testNetwork))
 	fmt.Println()
 	fmt.Println(" " + ui.Good.Render(ui.IconArr) + ui.Dim.Render(" Running the fake stealer…"))
+	step("A harmless fake stealer is about to read " + baitName + ".")
 
-	reader, err := startTestReader(b, target)
+	reader, err := startBaitReader(b, target, "")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		reader.Close()
-		for i := 0; i < 20; i++ { // the file can linger for a moment after the process ends
-			if _, err := os.Stat(reader.Path); err != nil || os.Remove(reader.Path) == nil {
-				return
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-	}()
-	pid := reader.PID
-	tr, _ := json.Marshal(engine.TestRequest{PID: pid, Nonce: strconv.Itoa(int(pid)), Since: time.Now()})
-	if err := os.WriteFile(paths.TestFile(), tr, 0o644); err != nil {
+	defer reader.Close() // (deletes its file through its handle, never by name)
+	tr, err := readerRequest(reader, target)
+	if err != nil {
 		return err
 	}
+	tr.Reserved = reserved
+	data, err := json.Marshal(tr)
+	if err != nil {
+		return err
+	}
+	if err := config.WriteDataFile(paths.TestFile(), data); err != nil {
+		return err
+	}
+	defer os.Remove(paths.TestFile())
+	if err := reader.release(); err != nil {
+		return err
+	}
+	step("Waiting for ABA to catch it…")
 	start := time.Now()
 	var found *alerts.Alert
 	for time.Since(start) < 20*time.Second && found == nil {
 		time.Sleep(200 * time.Millisecond)
+		if state, err := config.LoadState(); err == nil {
+			status := state.Verification[version]
+			if status.Attempted.Equal(reserved) && status.Outcome == config.TestNotFrozen {
+				outcome = config.TestNotFrozen
+				return exitf("ABA detected the test reader but couldn't confirm a freeze")
+			}
+		}
 		list, _ := alerts.List(5)
 		for _, a := range list {
-			if a.Test && a.Process != nil && a.Process.PID == pid {
-				found = a
+			if result := tr.Outcome(a); result != config.TestMissed {
+				found, outcome = a, result
+				break
 			}
 		}
 	}
-	died := !procinfo.Alive(pid, 0)
+	died := !procinfo.Alive(tr.PID, tr.Created)
 	reader.Close()
 	if found == nil {
-		os.Remove(paths.TestFile())
+		outcome = config.TestMissed
 		fmt.Println()
 		if died {
-			// Not a miss by ABA: there was nothing to catch.
-			fmt.Println(" " + ui.Bad.Bold(true).Render(ui.IconBad) + " " + ui.Plain.Render("The fake stealer ("+reader.As+") stopped before it read anything, so there was nothing to catch."))
+			fmt.Println(" " + ui.Bad.Bold(true).Render(ui.IconBad) + " " + ui.Plain.Render("The fake stealer ("+reader.As+") stopped without a confirmed freeze."))
 			return exitf("test could not run")
 		}
-		fmt.Println(" " + ui.Bad.Bold(true).Render(ui.IconBad) + " " + ui.Plain.Render("ABA didn't react within 20 seconds."))
+		fmt.Println(" " + ui.Bad.Bold(true).Render(ui.IconBad) + " " + ui.Plain.Render("ABA couldn't confirm a freeze within 20 seconds."))
 		fmt.Println("   " + ui.Hint("Find out why with", "aba doctor") + ui.Dim.Render(", and the log at "+paths.LogFile()))
 		return exitf("test failed")
 	}
 	fmt.Println()
-	phone := ""
-	if sec, err := config.LoadSecrets(); err == nil && sec.Phone.Enabled() {
-		phone = sec.Phone.Kind
+	if outcome != config.TestPassed {
+		return exitf("ABA detected the test reader but couldn't confirm a freeze")
 	}
-	fmt.Print(renderTestResult(found, phone))
+	step("Caught and frozen.")
+	details := map[string]any{"alertId": found.ID, "latencyMs": found.LatencyMS, "instant": found.Instant}
+	setDetails(details)
+	fmt.Print(renderTestResult(found))
 	return nil
+}
+
+// signedByMicrosoftCmd: `aba signed-by-microsoft <file>` exits 0 only if
+// file is code-signed by Microsoft, with a chain to one of Microsoft's own
+// roots and not revoked (provenance.VerifyMicrosoft). ABA-Setup.exe runs it
+// (with the aba.exe it has just installed) on the WebView2 installer it
+// downloads, before it starts that installer as administrator.
+func signedByMicrosoftCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "signed-by-microsoft <file>",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := provenance.VerifyMicrosoft(args[0]); err != nil {
+				return fmt.Errorf("%s isn't signed by Microsoft: %w", args[0], err)
+			}
+			fmt.Println("signed by Microsoft")
+			return nil
+		},
+	}
 }
 
 func testReaderCmd() *cobra.Command {
 	var beacon, do, send string
+	var registered bool
+	var at, stay int64
 	c := &cobra.Command{
 		Use:    "test-reader <path>...",
 		Hidden: true,
 		Args:   cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// --beacon: an address to keep in memory, the way a stealer keeps
-			// where it sends (for the end-to-end test of the autopsy).
+			// where it sends.
 			held := []byte(beacon)
-			time.Sleep(700 * time.Millisecond) // let `aba test` register our PID
+			if registered {
+				var ready [1]byte
+				if _, err := io.ReadFull(os.Stdin, ready[:]); err != nil || ready[0] != 1 {
+					return nil // parent went away before registration
+				}
+			} else {
+				time.Sleep(700 * time.Millisecond)
+			}
+			if at > 0 {
+				// --at: open at that instant (Unix ms), with others started
+				// to open theirs then too (the end-to-end test of many
+				// stealers at once, issue #149).
+				time.Sleep(time.Until(time.UnixMilli(at)))
+			}
 			for i, p := range args {
 				if i > 0 {
 					time.Sleep(300 * time.Millisecond)
@@ -467,13 +724,22 @@ func testReaderCmd() *cobra.Command {
 					}
 				}
 			}
+			if stay > 0 {
+				// --stay: as long as a stealer takes to send what it read,
+				// then gone (frozen before that, it never exits).
+				time.Sleep(time.Duration(stay) * time.Millisecond)
+				return nil
+			}
 			time.Sleep(60 * time.Second) // stay alive so the freeze is real; ABA kills us
 			runtime.KeepAlive(held)
 			return nil
 		},
 	}
+	c.Flags().BoolVar(&registered, "registered", false, "")
 	c.Flags().StringVar(&beacon, "beacon", "", "")
 	c.Flags().StringVar(&send, "send", "", "")
+	c.Flags().Int64Var(&at, "at", 0, "")
+	c.Flags().Int64Var(&stay, "stay", 0, "")
 	// --do overwrite|delete: act like ransomware or a wiper on the files
 	// instead of reading them (for the end-to-end tests).
 	c.Flags().StringVar(&do, "do", "", "")
@@ -483,7 +749,8 @@ func testReaderCmd() *cobra.Command {
 // ---- doctor ----
 
 func doctorCmd() *cobra.Command {
-	var fix bool
+	var fix, monitoring bool
+	var repair string
 	c := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check that everything is armed (--fix repairs)",
@@ -492,8 +759,26 @@ func doctorCmd() *cobra.Command {
 			if err := requireAdmin(); err != nil {
 				return err
 			}
+			if repair != "" {
+				results, err := doctor.Repair(repair)
+				if err != nil {
+					return err
+				}
+				setDetails(doctorDetails(true, nil, results))
+				for _, r := range results {
+					fmt.Printf("%s · %s\n", r.Name, r.Detail)
+				}
+				return nil
+			}
+			if monitoring {
+				// A request only. The desktop waits for a newer store check
+				// before showing a change in coverage.
+				return svcctl.Send(svcctl.CheckNow)
+			}
+			fixed := []string{}
 			if fix {
 				for _, d := range doctor.Fix() {
+					fixed = append(fixed, d)
 					fmt.Println(ui.Good.Render(ui.IconOK) + " " + d)
 				}
 				svcctl.Send(svcctl.CheckNow)
@@ -502,7 +787,9 @@ func doctorCmd() *cobra.Command {
 			fmt.Println(ui.Banner("doctor"))
 			fmt.Println()
 			fixes := 0
-			for _, r := range doctor.Run() {
+			results := doctor.Run()
+			setDetails(doctorDetails(fix, fixed, results))
+			for _, r := range results {
 				var icon string
 				switch r.Level {
 				case doctor.OK:
@@ -524,150 +811,35 @@ func doctorCmd() *cobra.Command {
 		},
 	}
 	c.Flags().BoolVar(&fix, "fix", false, "repair what can be repaired (admin)")
+	c.Flags().BoolVar(&monitoring, "check-monitoring", false, "request the service’s regular monitoring check (admin)")
+	c.Flags().StringVar(&repair, "repair", "", "repair and recheck one issue from the health check (admin)")
+	c.MarkFlagsMutuallyExclusive("fix", "check-monitoring", "repair")
 	return c
 }
 
 // ---- learn ----
 
-type suggestion struct {
-	rule  config.IgnoreRule
-	count int
-	tier  config.Tier
-	last  time.Time
-}
-
+// learnCmd is what's left of `aba learn` (learning mode was removed): one
+// line saying where trusting several apps at once went. Hidden; it takes
+// its old flags so that scripts calling it don't fail.
 func learnCmd() *cobra.Command {
-	var stop bool
-	var extend int
 	c := &cobra.Command{
-		Use:   "learn",
-		Short: "Trust several of your apps at once",
+		Use:    "learn",
+		Short:  "Removed: trust several apps at once with `aba trust <id> <id>…`",
+		Hidden: true,
+		Args:   cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			cfg, err := mustConfig()
-			if err != nil {
-				return err
-			}
-			if stop || extend > 0 {
-				if stop {
-					cfg.LearningUntil = time.Time{}
-					fmt.Println(ui.Good.Render(ui.IconOK) + " Learning mode ended. ABA now responds as configured (" + cfg.PresetName() + ").")
-				} else {
-					base := time.Now()
-					if cfg.Learning(base) {
-						base = cfg.LearningUntil
-					}
-					cfg.LearningUntil = base.Add(time.Duration(extend) * 24 * time.Hour)
-					fmt.Println(ui.Good.Render(ui.IconOK) + " Learning mode until " + cfg.LearningUntil.Format("Mon Jan 2 15:04"))
-				}
-				if err := config.SaveConfig(cfg); err != nil {
-					return err
-				}
-				return install.Reload()
-			}
-
-			list, _ := alerts.List(0)
-			byPath := map[string]*suggestion{}
-			for _, a := range list {
-				if a.Test || a.Process == nil || a.Process.Image == "" || a.Kind != alerts.KindRead {
-					continue
-				}
-				r, why := trust.Rule(a)
-				if why != "" {
-					continue // can't be trusted permanently (script host without a command line, a sweep…)
-				}
-				key := strings.ToLower(r.Path + "|" + r.Signer + "|" + r.SHA256 + "|" + r.CommandLine)
-				s := byPath[key]
-				if s == nil {
-					s = &suggestion{rule: r, tier: a.Tier}
-					byPath[key] = s
-				} else {
-					for _, b := range r.Baits {
-						if !s.rule.CoversBait(b) {
-							s.rule.Baits = append(s.rule.Baits, b)
-						}
-					}
-				}
-				if a.Tier.Rank() > s.tier.Rank() {
-					s.tier = a.Tier
-				}
-				s.count++
-				if a.Time.After(s.last) {
-					s.last = a.Time
-				}
-			}
-			var sugg []*suggestion
-			for _, s := range byPath {
-				ignored := false
-				for _, x := range cfg.Ignore {
-					if x.SameProgram(s.rule) {
-						covered := len(x.Baits) == 0
-						if !covered {
-							covered = len(s.rule.Baits) > 0
-							for _, b := range s.rule.Baits {
-								covered = covered && x.CoversBait(b)
-							}
-						}
-						ignored = ignored || covered
-					}
-				}
-				if !ignored {
-					sugg = append(sugg, s)
-				}
-			}
-			sort.Slice(sugg, func(i, j int) bool { return sugg[i].count > sugg[j].count })
-
-			fmt.Println(ui.Banner("learn"))
-			fmt.Println()
-			if cfg.Learning(time.Now()) {
-				fmt.Println(ui.Warn.Render("Learning mode: " + ui.Until(cfg.LearningUntil) + ". Critical threats are stopped; suspicious ones only alert for now."))
-			} else {
-				fmt.Println(ui.Dim.Render("Learning mode is off. ") + ui.Hint("Turn it back on:", "aba learn --extend 3"))
-			}
-			fmt.Println()
-			if len(sugg) == 0 {
-				fmt.Println(ui.Dim.Render("No programs to review: nothing new has touched your baits."))
-				return nil
-			}
-			names := baitNames()
-			var opts []huh.Option[int]
-			for i, s := range sugg {
-				label := fmt.Sprintf("%-9s %3d× %s", s.tier, s.count, ui.TruncateMiddle(s.rule.Path, 70))
-				if s.rule.Signer != "" {
-					label += ui.Dim.Render(words.signed + s.rule.Signer)
-				} else {
-					label += ui.Bad.Render(words.unsigned)
-				}
-				label += ui.Fainter.Render("  (" + trust.Describe(s.rule, names) + ")")
-				opts = append(opts, huh.NewOption(label, i).Selected(s.tier == config.TierInfo && s.rule.Signer != ""))
-			}
-			if !ui.IsTTY() {
-				for _, o := range opts {
-					fmt.Println("  " + o.Key)
-				}
-				return nil
-			}
-			var pick []int
-			if err := huh.NewMultiSelect[int]().Title("Ignore which programs from now on?").
-				Description(words.learnWarning).
-				Options(opts...).Value(&pick).WithTheme(theme()).Run(); err != nil || len(pick) == 0 {
-				fmt.Println(ui.Dim.Render("No changes."))
-				return nil
-			}
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			var rules []config.IgnoreRule
-			for _, i := range pick {
-				rules = append(rules, sugg[i].rule)
-			}
-			return addIgnore(rules...)
+			fmt.Println("Learning mode was removed. To trust several of your own apps at once: " + ui.Code.Render("aba trust <alert-id> <alert-id>…") + " (IDs from " + ui.Code.Render("aba alerts") + "), or tick them in the app's History and press \"It's mine\".")
+			return nil
 		},
 	}
-	c.Flags().BoolVar(&stop, "stop", false, "end learning mode now")
-	c.Flags().IntVar(&extend, "extend", 0, "extend (or restart) learning mode by N days")
+	c.Flags().Bool("stop", false, "")
+	c.Flags().Int("extend", 0, "")
+	c.Flags().Int("days", 0, "")
+	c.Flags().String("trust", "", "")
+	for _, f := range []string{"stop", "extend", "days", "trust"} {
+		c.Flags().MarkHidden(f)
+	}
 	return c
 }
 
@@ -685,13 +857,24 @@ func ignoreCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if len(cfg.Ignore) == 0 {
+			names := baitNames()
+			details := ruleDetails(cfg.Ignore, names)
+			for _, g := range cfg.TimedTrust {
+				if g.Active() {
+					details = append(details, timedDetail(g, names))
+				}
+			}
+			setDetails(map[string]any{"rules": details})
+			if len(details) == 0 {
 				fmt.Println(ui.Dim.Render(words.noRules))
 				return nil
 			}
-			names := baitNames()
-			for i, r := range cfg.Ignore {
-				fmt.Printf(" %2d  %s %s %s\n", i+1, r.Path, ui.Dim.Render("("+trust.Describe(r, names)+")"), ui.Fainter.Render(r.Note))
+			for _, d := range details {
+				number := ""
+				if d.Number > 0 {
+					number = strconv.Itoa(d.Number)
+				}
+				fmt.Printf(" %2s  %s %s %s %s\n", number, d.Rule.Path, ui.Dim.Render("("+d.Says+")"), ui.Fainter.Render(d.Rule.Note), ui.Fainter.Render("["+d.ID+"]"))
 			}
 			return nil
 		},
@@ -717,7 +900,7 @@ func ignoreCmd() *cobra.Command {
 	add.Flags().BoolVar(&tricks, "allow-tricks", false, "also when it reads baits in ways that look like evasion (some backup and security tools do)")
 	c.AddCommand(add)
 	c.AddCommand(&cobra.Command{
-		Use: "remove <number>", Short: "Remove an ignore rule (number from `ignore list`)", Args: cobra.ExactArgs(1),
+		Use: "remove <number | id>", Short: "Remove an ignore rule (its number or [id] from `ignore list`)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := requireAdmin(); err != nil {
 				return err
@@ -727,18 +910,43 @@ func ignoreCmd() *cobra.Command {
 				return err
 			}
 			n, err := strconv.Atoi(args[0])
-			if err != nil || n < 1 || n > len(cfg.Ignore) {
+			if err != nil || len(args[0]) == 12 {
+				n = 0
+				for _, g := range cfg.TimedTrust {
+					if g.ID() == strings.ToLower(args[0]) {
+						return removeTimed(g)
+					}
+				}
+				for i, r := range cfg.Ignore {
+					if r.ID() == strings.ToLower(args[0]) {
+						n = i + 1
+					}
+				}
+			}
+			if n > len(cfg.Ignore) && n <= len(cfg.Ignore)+len(cfg.TimedTrust) {
+				return exitf("remove temporary trust with its [id] from ignore list")
+			}
+			if n < 1 || n > len(cfg.Ignore) {
 				return exitf("no rule %s", args[0])
 			}
 			r := cfg.Ignore[n-1]
-			cfg.Ignore = append(cfg.Ignore[:n-1], cfg.Ignore[n:]...)
-			if err := config.SaveConfig(cfg); err != nil {
+			if err := config.UpdateProtection(func(current *config.Config) error {
+				for i, rule := range current.Ignore {
+					if rule.ID() == r.ID() && config.ReviewRule(rule) == config.ReviewRule(r) {
+						current.Ignore = append(current.Ignore[:i], current.Ignore[i+1:]...)
+						return nil
+					}
+				}
+				return exitf("review the current Trusted list again")
+			}); err != nil {
 				return err
 			}
+			setDetails(map[string]bool{"saved": true})
 			fmt.Println(ui.Good.Render(ui.IconOK) + " removed " + r.Path)
 			return install.Reload()
 		},
 	})
+	c.AddCommand(ignoreChangedCmd())
 	return c
 }
 
@@ -775,6 +983,14 @@ func baitCmd() *cobra.Command {
 				ids = append(ids, id)
 			}
 			sort.Strings(ids)
+			hidden, hideable := map[string]bool{}, false
+			if cfg, err := config.LoadConfig(); err == nil {
+				for _, b := range cfg.Baits {
+					spec, ok := baits.SpecFor(b)
+					hidden[b.ID] = ok && spec.Hide
+					hideable = hideable || (ok && spec.Hideable && st.Baits[b.ID] != nil)
+				}
+			}
 			for _, id := range ids {
 				bs := st.Baits[id]
 				status := ui.Good.Render(bs.Status)
@@ -784,17 +1000,35 @@ func baitCmd() *cobra.Command {
 				case "error", "missing":
 					status = ui.Bad.Render(bs.Status)
 				}
-				fmt.Printf(" %-20s %-8s %s\n", id, status, bs.Name)
+				name := bs.Name
+				if hidden[id] {
+					name += ui.Dim.Render(" (hidden)")
+				}
+				fmt.Printf(" %-20s %-8s %s\n", id, status, name)
 				for _, f := range bs.Files {
 					if f.Audit {
 						fmt.Println("   " + ui.Fainter.Render(f.Path))
 					}
 				}
 			}
+			var waiting []string
+			for id := range st.Waiting {
+				waiting = append(waiting, id)
+			}
+			sort.Strings(waiting)
+			for _, id := range waiting {
+				// Not planted: macOS or Windows didn't let ABA make it yet (baits.Wait).
+				fmt.Printf(" %-20s %-8s %s\n", id, ui.Warn.Render("waiting"), st.Waiting[id].Name)
+				fmt.Println("   " + ui.Fainter.Render("not planted yet: "+platform.OSName()+" doesn't let ABA make it yet. ABA plants it by itself once it may (`aba doctor` says why)"))
+			}
 			fmt.Println("\n" + ui.Hint("View one without tripping it:", "aba bait show <id>"))
+			if hideable {
+				fmt.Println(ui.Hint("Hide one from "+platform.FileManager+" (it stays a bait):", "aba bait hide <id>"))
+			}
 			return nil
 		},
 	})
+	c.AddCommand(baitHideCmd())
 	c.AddCommand(&cobra.Command{
 		Use: "catalog", Short: words.catalogShort,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -851,6 +1085,17 @@ func baitCmd() *cobra.Command {
 			if bs == nil {
 				return exitf("no bait %q (see `aba bait list`)", args[0])
 			}
+			type shown struct {
+				Path   string `json:"path"`
+				Size   int64  `json:"size"`
+				Text   string `json:"text,omitempty"`
+				Binary bool   `json:"binary"`
+			}
+			var files []shown
+			for _, f := range bs.Files {
+				files = append(files, shown{Path: f.Path, Size: f.Size, Text: strings.ReplaceAll(f.Text, "\r\n", "\n"), Binary: f.Text == ""})
+			}
+			setDetails(map[string]any{"id": bs.ID, "name": bs.Name, "files": files})
 			for _, f := range bs.Files {
 				fmt.Println(ui.Heading(f.Path))
 				if f.Text != "" {
@@ -862,7 +1107,8 @@ func baitCmd() *cobra.Command {
 			return nil
 		},
 	})
-	c.AddCommand(&cobra.Command{
+	var asFile bool
+	addBait := &cobra.Command{
 		Use: "add <path | catalog id>", Short: "Turn any file into a bait, or switch on one from the catalog",
 		Long: "With a path: that file becomes a bait (created with fake passwords if it doesn't exist).\n" +
 			"With an ID from `aba bait catalog` (e.g. chrome-profile): that bait is planted.",
@@ -875,18 +1121,27 @@ func baitCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if spec, ok := baits.ByID(args[0]); ok {
-				if err := install.AddCatalogBait(cfg, spec.ID); err != nil {
-					return err
-				}
-				d, err := install.SyncBaits(cfg)
+			if spec, ok := baits.ByID(args[0]); ok && !asFile {
+				// (Done by the service while it runs: install.Upkeep.)
+				d, err := install.Upkeep(install.UpkeepCatalog, spec.ID)
 				if err != nil {
 					return err
+				}
+				if st, _ := config.LoadState(); st != nil && st.Waiting[spec.ID] != nil {
+					fmt.Println(ui.Warn.Render("!") + " chosen: " + spec.Name + ". " + ui.Dim.Render(d))
+					return install.Reload()
 				}
 				fmt.Println(ui.Good.Render(ui.IconOK) + " planted: " + spec.Name + ". " + ui.Dim.Render(d))
 				return install.Reload()
 			}
 			p, _ := filepath.Abs(args[0])
+			// In your own user folder, reached without junctions or links, and
+			// if it's there already, yours (baits.CustomPath): checked again
+			// whenever ABA plants or puts it back.
+			p, err = baits.CustomPath(p, cfg.User)
+			if err != nil {
+				return exitf("%s can't be a bait: %v", args[0], err)
+			}
 			id := install.CustomID(p)
 			for _, b := range cfg.Baits {
 				if b.ID == id {
@@ -897,17 +1152,20 @@ func baitCmd() *cobra.Command {
 			if err := config.SaveConfig(cfg); err != nil {
 				return err
 			}
-			d, err := install.SyncBaits(cfg)
+			d, err := install.Upkeep(install.UpkeepSync, "")
 			if err != nil {
 				return err
 			}
 			fmt.Println(ui.Good.Render(ui.IconOK) + " " + p + " is now a bait (" + id + "). " + ui.Dim.Render(d))
+			setDetails(map[string]any{"id": id, "path": p})
 			return install.Reload()
 		},
-	})
+	}
+	addBait.Flags().BoolVar(&asFile, "file", false, "the argument is a file's path, even if it looks like a catalog ID")
+	c.AddCommand(addBait)
 	c.AddCommand(&cobra.Command{
 		Use: "rename", Short: words.renameShort,
-		Long: "ABA is open source, so the names it gives baits are no secret: every install picks its own from what file\n" +
+		Long: "A stealer may know the names ABA can give baits, so every install picks its own from what file\n" +
 			"grabbers look for. This picks again: baits whose name changes are removed and planted under the new one.\n" +
 			"Baits you added yourself, and fake profiles inside your browsers, stay where they are.",
 		Args: cobra.NoArgs,
@@ -915,16 +1173,40 @@ func baitCmd() *cobra.Command {
 			if err := requireAdmin(); err != nil {
 				return err
 			}
-			cfg, err := mustConfig()
-			if err != nil {
+			if _, err := mustConfig(); err != nil {
 				return err
 			}
-			d, err := install.RenameBaits(cfg)
+			d, err := install.Upkeep(install.UpkeepRename, "")
 			if err != nil {
 				return err
 			}
 			fmt.Println(ui.Good.Render(ui.IconOK) + " " + d + ". " + ui.Hint("See them:", "aba bait list"))
 			return install.Reload()
+		},
+	})
+	c.AddCommand(&cobra.Command{
+		Use: "replant <id>", Short: "Plant a bait again with fresh fake content",
+		Long: "Takes the bait away and plants it again under the same name, with new fake passwords, keys and tokens (for\n" +
+			"the same fake person). Access alone cannot establish what was sent. ABA replaces only its own unchanged\n" +
+			"files. It leaves your files and anything rewritten since planting alone.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireAdmin(); err != nil {
+				return err
+			}
+			if _, err := mustConfig(); err != nil {
+				return err
+			}
+			d, err := install.Upkeep(install.UpkeepReplant, args[0])
+			if rerr := install.Reload(); err == nil {
+				err = rerr
+			}
+			if err != nil {
+				return err
+			}
+			setDetails(map[string]any{"id": args[0]})
+			fmt.Println(ui.Good.Render(ui.IconOK) + " " + d)
+			return nil
 		},
 	})
 	c.AddCommand(&cobra.Command{
@@ -936,6 +1218,9 @@ func baitCmd() *cobra.Command {
 			cfg, err := mustConfig()
 			if err != nil {
 				return err
+			}
+			if config.CatalogBaitID(args[0]) != args[0] {
+				return exitf("use aba accounts to change protection for this profile")
 			}
 			var keep []config.BaitConfig
 			for _, b := range cfg.Baits {
@@ -963,7 +1248,7 @@ func baitCmd() *cobra.Command {
 			if err := config.SaveConfig(cfg); err != nil {
 				return err
 			}
-			_, err = install.SyncBaits(cfg)
+			_, err = install.Upkeep(install.UpkeepSync, "")
 			// The service re-reads the baits either way: anything the sync did
 			// change, it has to know about.
 			if rerr := install.Reload(); err == nil {
@@ -993,42 +1278,6 @@ func baitCmd() *cobra.Command {
 	return c
 }
 
-// ---- phone ----
-
-func phoneCmd() *cobra.Command {
-	c := &cobra.Command{Use: "phone", Short: "Test your phone alerts"}
-	c.AddCommand(&cobra.Command{
-		Use: "test", Short: "Send a test alert to your phone",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			sec, err := config.LoadSecrets()
-			if err != nil {
-				return err
-			}
-			if !sec.Phone.Enabled() {
-				return exitf("phone alerts are off; set them up with `aba configure`")
-			}
-			st, _ := config.LoadState()
-			var cache map[string][]string
-			if st != nil {
-				cache = st.DialCache
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			err = notify.NewSender(sec.Phone, notify.NewDialCache(cache)).Send(ctx, notify.Message{
-				Title: "A Better Antivirus test alert", Body: "If you can read this, phone alerts work.", Priority: 3})
-			if err != nil {
-				return err
-			}
-			fmt.Println(ui.Good.Render(ui.IconOK) + " Sent via " + sec.Phone.Describe())
-			return nil
-		},
-	})
-	return c
-}
-
 // ---- notify (runs in the user's session, started by the service) ----
 
 func notifyCmd() *cobra.Command {
@@ -1036,10 +1285,13 @@ func notifyCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use: "notify <alert-id>", Hidden: true, Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Closed by the service (answered elsewhere, replaced, the
+			// service stopping): its dialog goes with it.
+			notify.EndChildrenOnSignal()
 			if demo {
 				// Preview the alert UI with fake data; the buttons do nothing.
 				a := demoAlert()
-				notify.Toast("ABA: "+a.Title, a.Summary)
+				notify.Show(popupToast(notify.PlanFor(a), notify.Language("")))
 				notify.ShowPopup(a, "")
 				return nil
 			}
@@ -1055,48 +1307,89 @@ func notifyCmd() *cobra.Command {
 				env.Alert = a
 			} else {
 				b, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
-				if err != nil || json.Unmarshal(b, &env) != nil || (env.Alert == nil && !env.LearningEnded) {
+				if err != nil || json.Unmarshal(b, &env) != nil || (env.Alert == nil && env.Withdraw == "") {
 					return exitf("usage: aba notify <alert-id>")
 				}
 			}
-			if env.LearningEnded {
-				body := "From now on suspicious programs get the full response, not just critical ones."
-				if env.Trusted > 0 {
-					body += fmt.Sprintf(" %d program(s) you trusted stay allowed.", env.Trusted)
-				}
-				body += " Caught something of yours? Click \"It's mine\" on the alert."
-				notify.Toast("ABA: learning mode is over", body)
-				time.Sleep(3 * time.Second)
+			// The words in the person's language: the one picked in the app
+			// (the service passes it on), else their system's.
+			lang := notify.Language(env.Lang)
+			if env.Withdraw != "" {
+				// The alert was answered: its notifications go (withdraw.go).
+				notify.Withdraw(env.Withdraw)
 				return nil
 			}
 			a := env.Alert
-			if env.Autopsy && a.Autopsy != nil {
-				title := "ABA: what " + a.ExeName() + " had already opened"
-				if a.Autopsy.Sent == alerts.SentNothing {
-					title = "ABA: " + a.ExeName() + " was stopped before it sent anything"
+			// A notification about an alert that waits for an answer carries
+			// a tag: the service takes it down once the alert is answered
+			// (notify: withdraw.go).
+			// One that only tells more about it (it came back) has a tag of
+			// its own: it never takes the alert's own notification's place.
+			show := func(w notify.Words) {
+				w.Tag = notify.AskingTag(a)
+				if env.FollowUp {
+					w.Tag = notify.FollowUpTag(a)
 				}
-				notify.Toast(title, a.Autopsy.Headline)
-				notify.ShowAutopsy(a)
-				return nil
+				notify.Show(w)
 			}
-			notify.Toast("ABA: "+a.Title, a.Summary)
-			// Info is just noted. Everything else (learning alerts included) gets
-			// the popup, so marking an app as yours is one click.
-			quiet := !a.Test && a.Tier == config.TierInfo
-			if quiet {
+			// Streamer mode (the person's own setting, package streamer):
+			// the headline, the program's name and a neutral line; the rest
+			// in the app. The catch itself is the service's and unchanged.
+			if streamer.Now().Active {
+				switch {
+				case env.ToastOnly && env.Toast != nil:
+					show(env.Toast.ForStream().In(lang))
+				case env.ToastOnly:
+					show(notify.StreamToast().In(lang))
+				case !a.Test && a.Tier == config.TierInfo:
+					show(notify.PlanFor(a).ForStream().In(lang))
+				default:
+					show(popupToast(notify.PlanFor(a).ForStream(), lang))
+					notify.ShowStreamPopup(a, lang)
+					return nil
+				}
 				time.Sleep(3 * time.Second) // let the toast process start before we exit
 				return nil
 			}
+			if env.ToastOnly {
+				// Only a notification: the app shows the rest. (Its buttons
+				// open the app on the alert; on Linux, Show waits for them.)
+				if env.Toast != nil {
+					show(env.Toast.In(lang))
+				} else {
+					show(notify.Words{Style: notify.StyleWarn, Head: a.Title, Body: a.Summary, Alarm: true})
+				}
+				time.Sleep(3 * time.Second) // let the toast process start before we exit
+				return nil
+			}
+			// Info is just noted. Everything else gets
+			// the popup, so marking an app as yours is one click.
+			quiet := !a.Test && a.Tier == config.TierInfo
+			if quiet {
+				show(notify.PlanFor(a).In(lang))
+				time.Sleep(3 * time.Second) // let the toast process start before we exit
+				return nil
+			}
+			show(popupToast(notify.PlanFor(a), lang))
 			cli := paths.InstalledCLI()
 			if _, err := os.Stat(cli); err != nil {
 				cli, _ = os.Executable()
 			}
-			notify.ShowPopup(a, cli)
+			notify.ShowPopupIn(a, cli, lang)
 			return nil
 		},
 	}
 	c.Flags().BoolVar(&demo, "demo", false, "show a sample alert (nothing is installed or changed)")
 	return c
+}
+
+// popupToast is the notification that comes with a popup: the popup is
+// where it's answered, so the notification has no buttons of its own (and
+// doesn't wait for them).
+func popupToast(p notify.Plan, lang string) notify.Words {
+	w := p.In(lang)
+	w.Alert, w.Buttons = "", nil
+	return w
 }
 
 func demoAlert() *alerts.Alert {
@@ -1107,12 +1400,104 @@ func demoAlert() *alerts.Alert {
 		Baits:   []alerts.BaitHit{{Name: "passwords.txt on the Desktop", Path: words.demoBait, Access: "read", Time: time.Now()}},
 		Process: &alerts.Process{PID: 4242, Image: words.demoImage},
 	}
-	a.AddAction(config.ActionFreeze, nil, "1 process(es) frozen")
+	a.AddAction(config.ActionFreeze, nil, "1 process frozen")
 	a.AddAction(config.ActionBlockProgram, nil, "")
 	return a
 }
 
 // ---- instant freeze ----
+
+// ---- preset ----
+
+// presetCmd sets the protection level. Strict requires a current review.
+func presetCmd() *cobra.Command {
+	var warnActs, critActs, confirm, approve string
+	var review bool
+	c := &cobra.Command{
+		Use:   "preset [alert|balanced|strict|custom]",
+		Short: "How ABA responds when something takes a bait",
+		Long: "alert, balanced or strict; or custom with your own actions for suspicious (--warn) and critical\n" +
+			"(--critical) readers, comma-separated, from: freeze, block-program, kill, isolate, disable-adapters.\n" +
+			"Every reader is alerted on either way; an empty list means only that.\n\n" +
+			"Switching to strict first lists the apps that touched baits recently and were only warned about\n" +
+			"(Strict would freeze them), so you can trust yours; --review shows that list without switching.",
+		Example: "  aba preset balanced\n  aba preset strict\n  aba preset --review\n  aba preset custom --warn block-program --critical freeze,block-program,kill",
+		Args:    cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireAdmin(); err != nil {
+				return err
+			}
+			cfg, err := mustConfig()
+			if err != nil {
+				return err
+			}
+			switching := len(args) == 1 && strings.EqualFold(args[0], "strict")
+			if review || switching {
+				if review && len(args) > 0 || cmd.Flags().Changed("warn") || cmd.Flags().Changed("critical") || cmd.Flags().Changed("confirm") && confirm == "" || cmd.Flags().Changed("approve") && approve == "" {
+					return errStrictReview
+				}
+				return strictReview(cfg, switching, confirm, approve)
+			}
+			if cmd.Flags().Changed("confirm") || cmd.Flags().Changed("approve") {
+				return errStrictReview
+			}
+			if len(args) == 0 {
+				fmt.Println("The protection level is " + ui.Bold.Render(cfg.PresetName()) + ".")
+				for _, p := range config.Presets {
+					fmt.Printf("  %-9s %s\n", p.ID, ui.Dim.Render(p.Description))
+				}
+				fmt.Println(ui.Hint("Change:", "aba preset alert|balanced|strict"))
+				return nil
+			}
+			id := strings.ToLower(args[0])
+			custom := cmd.Flags().Changed("warn") || cmd.Flags().Changed("critical")
+			if id == "custom" {
+				if !custom {
+					return exitf("say what happens: `aba preset custom --warn <actions> --critical <actions>`")
+				}
+				warn, err := parseActions(warnActs)
+				if err != nil {
+					return exitf("--warn: %v", err)
+				}
+				crit, err := parseActions(critActs)
+				if err != nil {
+					return exitf("--critical: %v", err)
+				}
+				cfg.Preset = "custom"
+				cfg.Responses = map[config.Tier][]config.Action{}
+				if len(warn) > 0 {
+					cfg.Responses[config.TierWarn] = warn
+				}
+				if len(crit) > 0 {
+					cfg.Responses[config.TierCritical] = crit
+				}
+			} else if custom {
+				return exitf("--warn and --critical go with `aba preset custom`")
+			} else if _, ok := config.PresetByID(id); !ok {
+				return exitf("use `aba preset alert`, `balanced`, `strict` or `custom`")
+			} else {
+				if err := cfg.ApplyPreset(id); err != nil {
+					return err
+				}
+			}
+			if err := config.UpdateProtection(func(current *config.Config) error {
+				current.Preset, current.Responses = cfg.Preset, cfg.Responses
+				return nil
+			}); err != nil {
+				return err
+			}
+			setDetails(map[string]bool{"saved": true})
+			fmt.Println(ui.Good.Render(ui.IconOK) + " Protection level: " + cfg.PresetName() + ui.Dim.Render(" ("+responseLine(cfg)+")"))
+			return install.Reload()
+		},
+	}
+	c.Flags().StringVar(&warnActs, "warn", "", "custom: actions for suspicious readers, comma-separated")
+	c.Flags().StringVar(&critActs, "critical", "", "custom: actions for critical readers, comma-separated")
+	c.Flags().StringVar(&confirm, "confirm", "", "digest from the current Strict review")
+	c.Flags().StringVar(&approve, "approve", "", "comma-separated reviewed rule IDs to trust permanently with --confirm")
+	c.Flags().BoolVar(&review, "review", false, "list the apps Strict would freeze that were only warned about, and trust yours (without switching)")
+	return c
+}
 
 func instantCmd() *cobra.Command {
 	c := &cobra.Command{
@@ -1136,6 +1521,7 @@ func instantCmd() *cobra.Command {
 				fmt.Println("Instant freeze is " + state + ".  " + ui.Hint("Change:", "aba instant on|off"))
 				return nil
 			}
+			before := cfg.InstantFreeze
 			switch strings.ToLower(args[0]) {
 			case "on":
 				cfg.InstantFreeze = true
@@ -1144,7 +1530,7 @@ func instantCmd() *cobra.Command {
 			default:
 				return exitf("use `aba instant on` or `aba instant off`")
 			}
-			if err := config.SaveConfig(cfg); err != nil {
+			if err := saveTrapSwitch(cfg, "instant", before != cfg.InstantFreeze); err != nil {
 				return err
 			}
 			fmt.Println(ui.Good.Render(ui.IconOK) + " Instant freeze " + args[0])
@@ -1152,113 +1538,6 @@ func instantCmd() *cobra.Command {
 		},
 	}
 	return c
-}
-
-// ---- clipboard bait ----
-
-func clipboardCmd() *cobra.Command {
-	c := &cobra.Command{
-		Use:   "clipboard [on|off|test]",
-		Short: "Detect clippers with a fake wallet address on the clipboard",
-		Long: "Clippers are malware that swap a crypto wallet address you copied for the attacker's, so\n" +
-			"the money you send goes to them. With this on, while nobody is using the PC, ABA now and\n" +
-			"then puts a bait wallet address on the clipboard for a few seconds and watches it. If a\n" +
-			"program swaps it, that program is a clipper: it's frozen, cut off and you're alerted.\n\n" +
-			"Your clipboard is put back right after. The bait never shows up in clipboard history.\n" +
-			"It is a real address that ABA made and holds the key to, so a clipper that checks\n" +
-			"addresses can't tell it apart, and nothing sent to it would be lost (`aba clipboard key`).\n" +
-			"Plain text on the clipboard is saved and put back; while it holds anything else (files,\n" +
-			"pictures), no bait.",
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if runtime.GOOS != "windows" {
-				return exitf("the clipboard bait is %s", platform.ErrUnsupported)
-			}
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			cfg, err := mustConfig()
-			if err != nil {
-				return err
-			}
-			if len(args) == 0 {
-				state := ui.Bad.Render("off")
-				if cfg.ClipboardBait {
-					state = ui.Good.Render("on")
-				}
-				fmt.Println("The clipboard bait is " + state + ".  " + ui.Hint("Change:", "aba clipboard on|off"))
-				return nil
-			}
-			switch strings.ToLower(args[0]) {
-			case "on":
-				cfg.ClipboardBait = true
-			case "off":
-				cfg.ClipboardBait = false
-			default:
-				return exitf("use `aba clipboard on` or `aba clipboard off`")
-			}
-			if err := config.SaveConfig(cfg); err != nil {
-				return err
-			}
-			fmt.Println(ui.Good.Render(ui.IconOK) + " Clipboard bait " + strings.ToLower(args[0]))
-			return install.Reload()
-		},
-	}
-	c.AddCommand(&cobra.Command{
-		Use:   "key <address>",
-		Short: "The private key of a bait address, should anything ever be sent to one",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			return clipboardKey(args[0])
-		},
-	})
-	c.AddCommand(&cobra.Command{
-		Use:   "test",
-		Short: "Watch it catch a harmless fake clipper",
-		Long: "Starts a harmless fake clipper from your Temp folder and has ABA put a bait out right away,\n" +
-			"instead of waiting until nobody is using the PC. Don't touch the mouse or keyboard for a few\n" +
-			"seconds while it runs. Your clipboard is put back afterwards.",
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := requireAdmin(); err != nil {
-				return err
-			}
-			return runClipboardTest()
-		},
-	})
-	return c
-}
-
-// clipboardKey is `aba clipboard key <address>`.
-func clipboardKey(address string) error {
-	c, i, at, ok := clipbait.Lookup(paths.DataDir(), address)
-	if !ok {
-		return exitf("%s isn't an address ABA put out as a bait", address)
-	}
-	sec, err := config.LoadSecrets()
-	if err != nil {
-		return err
-	}
-	k := clipbait.KeysFromSeed(sec.ClipboardSeed, paths.DataDir(), func(string, ...any) {})
-	if k == nil || k.Address(c, i) != address {
-		return exitf("ABA put %s out, but its key can't be made again (was ABA reinstalled since?)", address)
-	}
-	how := map[clipbait.Coin]string{
-		clipbait.Bitcoin:       "a Bitcoin wallet: import it as a private key (WIF), legacy address",
-		clipbait.BitcoinSegwit: "a Bitcoin wallet: import it as a private key (WIF), native segwit (p2wpkh) address",
-		clipbait.Ethereum:      "an Ethereum wallet (MetaMask and the like): import it as a private key",
-		clipbait.Tron:          "a Tron wallet (TronLink and the like): import it as a private key",
-	}[c]
-	fmt.Println()
-	fmt.Println(" " + ui.Plain.Render("Bait address ") + ui.Bold.Render(address) + ui.Dim.Render(" ("+string(c)+", put out "+at.Local().Format("2 Jan 2006 15:04")+")"))
-	fmt.Println(" " + ui.Plain.Render("Private key  ") + ui.Code.Render(k.PrivateText(c, i)))
-	fmt.Println()
-	fmt.Println(" " + ui.Dim.Render("To get anything sent to it back, use it in "+how+"."))
-	fmt.Println(" " + ui.Dim.Render("Anyone with this key can take what's there: don't share it."))
-	return nil
 }
 
 // testReason is the verdict of the test alert in a few words.
@@ -1276,7 +1555,7 @@ func testReason(a *alerts.Alert) string {
 }
 
 // renderTestResult is what `aba test` prints once ABA has reacted.
-func renderTestResult(found *alerts.Alert, phoneKind string) string {
+func renderTestResult(found *alerts.Alert) string {
 	var b strings.Builder
 	rows := [][3]string{{"", "Caught", ui.TierWord(found.Tier) + ui.Dim.Render(": "+testReason(found))}}
 	switch {
@@ -1287,18 +1566,38 @@ func renderTestResult(found *alerts.Alert, phoneKind string) string {
 	default:
 		rows = append(rows, [3]string{"x", "Not frozen", ui.Dim.Render("see the alert for why")})
 	}
-	alert := "popup on your desktop"
-	if phoneKind != "" {
-		alert += ", and your phone (" + phoneKind + ")"
+	alert := "desktop popup requested"
+	if appInstalled() {
+		alert = "desktop app requested"
 	}
-	rows = append(rows, [3]string{"", "Alerted", ui.Dim.Render(alert)}, [3]string{"", "Cleaned up", ui.Dim.Render("the fake stealer was killed and deleted")})
+	rows = append(rows, [3]string{"", "Desktop", ui.Dim.Render(alert)})
 	for _, r := range rows {
 		mark := ui.Good.Bold(true).Render(ui.IconOK)
-		if r[0] == "x" {
+		switch r[0] {
+		case "x":
 			mark = ui.Bad.Bold(true).Render(ui.IconBad)
+		case "-":
+			mark = ui.Dim.Render(ui.IconDot)
 		}
 		fmt.Fprintf(&b, " %s %s %s\n", mark, ui.Plain.Render(fmt.Sprintf("%-11s", r[1])), r[2])
 	}
-	b.WriteString("\n " + ui.Plain.Render("That's what happens to a real one.") + ui.Dim.Render(" Everything ABA saw: ") + ui.Code.Render("aba alerts show "+found.ID[strings.LastIndex(found.ID, "-")+1:]) + "\n")
+	b.WriteString("\n " + ui.Plain.Render("This tests one bait. Network blocking isn't tested.") + ui.Dim.Render(" Everything ABA saw: ") + ui.Code.Render("aba alerts show "+found.ID[strings.LastIndex(found.ID, "-")+1:]) + "\n")
 	return b.String()
+}
+
+func checkPriorActions(a *alerts.Alert) error {
+	if a == nil || !a.Dispute.Active() {
+		return nil
+	}
+	var left []string
+	for _, st := range a.Dispute.Steps {
+		if st.Undoable() {
+			left = append(left, st.ID)
+		}
+	}
+	if len(left) == 0 {
+		return nil
+	}
+	return exitf("You said \"Not mine\" on alert %s and ABA cleaned up after it (%s). Trusting it doesn't put any of that back.\n"+
+		"Review the changes to alert %s before trusting it again.", alerts.Visible(a.ID), strings.Join(left, ", "), alerts.Visible(a.ID))
 }

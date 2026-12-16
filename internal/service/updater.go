@@ -2,68 +2,68 @@ package service
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os/exec"
 	"time"
 
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
-	"github.com/vulnix0x4/a-better-antivirus/internal/notify"
-	"github.com/vulnix0x4/a-better-antivirus/internal/session"
+	"github.com/vulnix0x4/a-better-antivirus/internal/install"
 	"github.com/vulnix0x4/a-better-antivirus/internal/update"
 )
 
 // updateLoop checks for a new signed release a few minutes after start, then
 // about once a day, when the user turned automatic updates on.
 func (s *server) updateLoop(ctx context.Context) {
-	wait := 5*time.Minute + rand.N(15*time.Minute)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-		s.safe("update check", func() { s.checkForUpdate(ctx) })
-		wait = 24*time.Hour + rand.N(2*time.Hour)
-	}
+	// The desktop app of this version, on a PC that doesn't have it yet
+	// (updated by a version from before the app): whether or not automatic
+	// updates are on.
+	go s.safe("desktop app", func() {
+		update.KeepApp(ctx, Version, s.log.Printf, nil)
+	})
+	// Decoys planted with older fake content: planted again, once per
+	// version (refresh.go).
+	go s.safe("decoys refresh", s.refreshDecoysStart)
+	updateSchedule(ctx, func() { s.safe("update check", func() { s.checkForUpdate(ctx) }) })
 }
 
-// learningCheck announces, once, that learning mode has ended (only when it
-// actually changes something, i.e. non-critical readers have responses).
-func (s *server) learningCheck() {
+func updateSchedule(ctx context.Context, check func()) {
+	scheduled(ctx, 5*time.Minute+rand.N(15*time.Minute), func() time.Duration {
+		check()
+		return 24*time.Hour + rand.N(2*time.Hour)
+	})
+}
+
+// dropLearningMode saves, once, a config file that still has learning
+// mode's end date (learning mode was removed): loading it worked out whether
+// the Strict check is owed (config.StrictCheckOwed), and that's kept from
+// now on, however long it takes the person to open the app.
+func (s *server) dropLearningMode() {
 	s.mu.Lock()
-	cfg := s.cfg
+	from := s.cfg != nil && s.cfg.FromLearningMode()
 	s.mu.Unlock()
-	if cfg == nil || cfg.LearningUntil.IsZero() || cfg.Learning(time.Now()) || !cfg.LearningMatters() {
+	if !from {
 		return
 	}
-	st, err := config.LoadState()
-	if err != nil || st.LearningNotice.Equal(cfg.LearningUntil) {
+	cfg, err := config.LoadConfig()
+	if err != nil || !cfg.FromLearningMode() {
 		return
 	}
-	if time.Since(cfg.LearningUntil) > 7*24*time.Hour {
-		// Ended long ago (service was off): just record it, no stale toast.
-	} else {
-		note, _ := json.Marshal(notify.Envelope{LearningEnded: true, Trusted: len(cfg.Ignore)})
-		if n, err := session.LaunchWithInput(s.cliExe, note, "notify"); err != nil || n == 0 {
-			return // nobody signed in yet: try again at the next check
-		}
+	if err := config.SaveConfig(cfg); err != nil {
+		s.log.Printf("learning mode's date: %v", err)
+		return
 	}
-	until := cfg.LearningUntil
-	config.UpdateState(func(st *config.State) error { st.LearningNotice = until; return nil })
-	s.log.Printf("learning mode ended (%s); user notified", until.Format(time.RFC3339))
+	s.log.Printf("learning mode's date dropped from the settings (Strict check owed: %v)", cfg.StrictCheckOwed)
 }
 
-func recordUpdate(latest, result string) {
+func recordUpdate(latest, result string, installFailed bool) {
 	config.UpdateState(func(st *config.State) error {
-		if st.Update == nil {
-			st.Update = &config.UpdateStatus{}
+		st.RecordUpdateCheck(latest, result, time.Now())
+		if installFailed {
+			st.RecordUpdateFailure(st.Update.LastCheck)
 		}
-		st.Update.LastCheck = time.Now()
-		if latest != "" {
-			st.Update.Latest = latest
-		}
-		st.Update.LastResult = result
 		return nil
 	})
 }
@@ -71,6 +71,10 @@ func recordUpdate(latest, result string) {
 func (s *server) checkForUpdate(ctx context.Context) {
 	s.mu.Lock()
 	on := s.cfg != nil && s.cfg.AutoUpdate
+	channel := update.Stable
+	if s.cfg != nil {
+		channel = update.Channel(s.cfg.UpdateChannel)
+	}
 	s.mu.Unlock()
 	if !on || !update.Updatable(Version) {
 		return
@@ -83,35 +87,64 @@ func (s *server) checkForUpdate(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
-	rel, err := update.Latest(ctx)
+	rel, err := update.Find(ctx, channel)
 	if err != nil {
-		s.log.Printf("update check: %v", err)
-		recordUpdate("", "check failed: "+err.Error())
+		s.log.Printf("update check (%s): %v", channel, err)
+		recordUpdate("", "check failed: "+err.Error(), false)
 		return
 	}
 	if !update.Newer(Version, rel.Tag) {
-		recordUpdate(rel.Tag, "up to date")
+		recordUpdate(rel.Tag, "up to date", false)
 		return
 	}
-	s.log.Printf("update: %s is available (running %s); downloading", rel.Tag, Version)
-	exe, err := update.Download(ctx, rel, update.Dir())
+	s.log.Printf("update: %s is available on %s (running %s); downloading", rel.Tag, channel, Version)
+	exe, err := update.Download(ctx, rel, update.Dir(), channel)
 	if err != nil {
 		s.log.Printf("update: %v", err)
-		recordUpdate(rel.Tag, "not installed: "+err.Error())
+		recordUpdate(rel.Tag, "not installed: "+withAVHint(err), true)
+		return
+	}
+	// A download can take minutes. Respect changes made in Settings
+	// before handing it to the installer, including opting out of betas.
+	cfg, err := config.LoadConfig()
+	if err != nil || !autoUpdateAllowed(cfg, rel) {
+		s.log.Printf("update: deferred %s because automatic updates or the channel could not be confirmed", rel.Tag)
 		return
 	}
 	update.Cleanup(exe)
 	s.log.Printf("update: %s verified (signature + checksum); handing over to it", rel.Tag)
-	recordUpdate(rel.Tag, "installing "+rel.Tag)
+	recordUpdate(rel.Tag, "installing "+rel.Tag, false)
 
 	// The new binary stops this service, swaps the files and starts itself.
 	// It must outlive us, so it runs detached.
 	cmd := exec.Command(exe, "update", "apply", "--file", exe, "--from", Version)
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
+		// Downloaded and checked a moment ago: gone, or refused, is an
+		// antivirus' doing (Windows says so: ERROR_VIRUS_INFECTED).
+		if errors.Is(err, fs.ErrNotExist) {
+			err = fmt.Errorf("%w (%w)", err, install.ErrAVBlocked)
+		}
 		s.log.Printf("update: could not start the installer: %v", err)
-		recordUpdate(rel.Tag, "not installed: "+err.Error())
+		recordUpdate(rel.Tag, "not installed: "+withAVHint(err), true)
 		return
 	}
+	// The hand-over: the verified new version is ABA from here on (by its
+	// process, engine's own.go), until it stops this service. What it does
+	// before that is recognised by this and nothing else.
+	s.registerOwn(cmd.Process)
 	cmd.Process.Release()
+}
+
+func autoUpdateAllowed(cfg *config.Config, r *update.Release) bool {
+	return cfg != nil && cfg.AutoUpdate && r != nil && update.Allowed(cfg.UpdateChannel, r) == nil
+}
+
+// withAVHint is err's words, and what to do when an antivirus is what
+// stopped the update (install.AVBlocked): the app shows them.
+func withAVHint(err error) string {
+	if install.AVBlocked(err) {
+		return err.Error() + ". " + install.AVHint()
+	}
+	return err.Error()
 }

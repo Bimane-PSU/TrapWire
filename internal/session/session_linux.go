@@ -1,24 +1,5 @@
 package session
 
-// On Linux the service runs as root, outside anyone's desktop. A desktop
-// notification is a message on the user's own session bus (D-Bus), which
-// only that user may connect to. So the popup is started as each person who
-// has a session bus (/run/user/<uid>/bus), and it talks to their desktop
-// itself (see notify).
-//
-// It runs as a unit of its own, started by systemd as that user: not as a
-// child of the service. A child would live in the service's control group,
-// which is the one group isolation lets through (see netguard), and a
-// program of the user's has no business being there; and it would be ended
-// whenever the service restarts. The alert goes in on its standard input,
-// from a file only root can read, which systemd opens for it: never on a
-// command line, which anything on the machine can read.
-//
-// A server with nobody at a desktop has session buses only for people logged
-// in over SSH, with no notification service on them: the popup sees that and
-// ends without showing anything. Alerts there go to the phone, the log, and
-// the frozen program's own terminal.
-
 import (
 	"crypto/rand"
 	"encoding/hex"
@@ -41,6 +22,29 @@ import (
 // launched into.
 func LaunchInActiveSessions(exe string, args ...string) (int, error) {
 	return LaunchWithInput(exe, nil, args...)
+}
+
+// LaunchAs runs exe with args as the person with uid only (their own
+// session bus), never with the service's rights.
+func LaunchAs(uid uint32, exe string, args ...string) error {
+	return launch(uid, exe, nil, args)
+}
+
+// SeatPerson is the person at the main screen and keyboard now (logind's
+// seat0 active session), false when nobody is or logind can't say.
+func SeatPerson() (uint32, bool) {
+	b, err := os.ReadFile("/run/systemd/seats/seat0")
+	if err != nil {
+		return 0, false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "ACTIVE_UID="); ok {
+			if n, err := strconv.ParseUint(v, 10, 32); err == nil && n != 0 {
+				return uint32(n), true
+			}
+		}
+	}
+	return 0, false
 }
 
 // LaunchWithInput is LaunchInActiveSessions with input on the program's
@@ -112,6 +116,44 @@ func systemdRun() string {
 }
 
 func launch(uid uint32, exe string, input []byte, args []string) error {
+	return launchUnit(uid, exe, input, args, "")
+}
+
+// LaunchPopup is LaunchWithInput for a popup: a program that waits for the
+// person (see Popup). It returns one for each person it started for.
+func LaunchPopup(exe string, input []byte, args ...string) ([]*Popup, error) {
+	var out []*Popup
+	var first error
+	for _, uid := range People() {
+		p, err := launchPopup(uid, exe, input, args)
+		if err != nil {
+			if first == nil {
+				first = fmt.Errorf("user %d: %w", uid, err)
+			}
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, first
+}
+
+// launchPopup starts a popup as a unit with a name of its own, so the
+// service can stop it (and everything it started) by that name.
+func launchPopup(uid uint32, exe string, input []byte, args []string) (*Popup, error) {
+	var r [6]byte
+	rand.Read(r[:])
+	unit := "aba-popup-" + hex.EncodeToString(r[:]) + ".service"
+	if err := launchUnit(uid, exe, input, args, unit); err != nil {
+		return nil, err
+	}
+	return &Popup{session: uid,
+		alive: func() bool { return exec.Command("systemctl", "is-active", "--quiet", unit).Run() == nil },
+		end:   func() { exec.Command("systemctl", "stop", "--no-block", unit).Run() },
+	}, nil
+}
+
+// launchUnit is launch, as the unit named unit ("": systemd picks a name).
+func launchUnit(uid uint32, exe string, input []byte, args []string, unit string) error {
 	run := systemdRun()
 	if run == "" {
 		return errors.New("systemd-run isn't here")
@@ -129,6 +171,9 @@ func launch(uid uint32, exe string, input []byte, args []string) error {
 		"--working-directory=" + u.HomeDir,
 		// Started means running the program (so its input is open by then).
 		"-p", "Type=exec", "-p", "StandardOutput=null", "-p", "StandardError=journal",
+	}
+	if unit != "" {
+		cmd = append(cmd, "--unit="+unit)
 	}
 	if lang := os.Getenv("LANG"); lang != "" {
 		cmd = append(cmd, "--setenv=LANG="+lang)

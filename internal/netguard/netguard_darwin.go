@@ -1,24 +1,6 @@
 package netguard
 
-// Cutting network access on macOS, without a network extension.
-//
-// One program: macOS's packet filter (pf) can't tell programs apart, and the
-// part of macOS that can (NetworkExtension) needs an entitlement from Apple.
-// So BlockProgram closes every connection the program's processes have open
-// (pid_shutdown_sockets, root only). The processes are frozen at the same
-// time, so they can't open new ones; if you let one run again (`aba resume`),
-// it gets its internet back like on Windows.
-//
-// The whole Mac (Strict mode): pf blocks everything except the Mac talking to
-// itself, getting an address on its network (DHCP, IPv6 neighbour
-// discovery), and root's own connections to the alert servers (ABA's phone
-// alerts), by the addresses the service remembered while it could still look
-// them up (DialCache). Measured: everything else blocked, and a phone alert
-// still went out. The rules live in an anchor of their own under Apple's
-// ("com.apple/*", which macOS's own pf configuration loads), so they sit
-// beside Apple's and are removed in one go. pf's rules don't survive a
-// restart of the Mac by themselves: the service puts them back each time it
-// starts while the Mac is meant to be isolated.
+// Isolation uses a separate packet filter anchor. Keep local and network configuration traffic working.
 
 import (
 	"errors"
@@ -64,7 +46,6 @@ func lastLine(s string) string {
 	return s
 }
 
-// alertAddrs are the addresses ABA's phone alerts go to, as remembered.
 func alertAddrs() []string {
 	st, err := config.LoadState()
 	if err != nil || st == nil {
@@ -141,10 +122,21 @@ func Unisolate() error {
 
 // BlockProgram cuts one program's network access: it closes every
 // connection the processes running it have open (see the top of this file).
+//
+// Never a program on the Mac's own system volume (/bin/bash, /bin/cat,
+// /usr/bin/osascript): every program uses those, and closing every
+// process's connections would cut off yours too. A catch of one closes only
+// the caught processes' (CutProcesses).
 func BlockProgram(path string) error {
+	if onSystemVolume(path) {
+		return fmt.Errorf("not cut off as a whole: %s is the Mac's own, and other programs use it too; what ABA froze of it stays frozen", path)
+	}
 	pids := procinfo.RunningImage(path)
 	if len(pids) == 0 {
-		return nil
+		// (Its file isn't cut: a start of it later isn't either. A catch
+		// that had already finished was never cut off: Mac night 2026-12-10,
+		// the card said "Cut off." about a program that had ended.)
+		return config.ErrNothingToCut
 	}
 	var errs []string
 	for _, pid := range pids {
@@ -158,6 +150,52 @@ func BlockProgram(path string) error {
 	return nil
 }
 
+// CutProcesses closes the connections of these processes only (a catch of a
+// program the whole Mac shares, /bin/bash or /bin/cat: BlockProgram would
+// close those of every bash you have running). They're frozen, so they
+// can't open new ones; let run again, they get their internet back.
+func CutProcesses(pids []uint32) (bool, error) {
+	if len(pids) == 0 {
+		return false, nil
+	}
+	var errs []string
+	for _, pid := range pids {
+		if err := procinfo.ShutdownSockets(pid); err != nil {
+			errs = append(errs, fmt.Sprintf("pid %d: %v", pid, err))
+		}
+	}
+	if len(errs) == len(pids) {
+		return false, errors.New("couldn't close their connections: " + strings.Join(errs, "; "))
+	}
+	return true, nil
+}
+
+// onSystemVolume: path is on the Mac's signed system volume, which nothing
+// can change while the Mac runs.
+func onSystemVolume(path string) bool {
+	for _, d := range []string{"/System/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/usr/lib/", "/bin/", "/sbin/"} {
+		if strings.HasPrefix(path, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// BlockOffline: a Mac's firewall (pf) can't tell programs apart, and a
+// per-app filter needs a signed network extension ABA doesn't have: a
+// program kept offline is frozen at its first try instead (see package
+// untrusted). Nothing is put in place.
+func BlockOffline(path string) error { return nil }
+
+// UnblockOffline: nothing was put in place.
+func UnblockOffline(path string) error { return nil }
+
+// OfflineUpFront: not on a Mac (see BlockOffline).
+func OfflineUpFront() bool { return false }
+
+// KeepOffline: nothing is kept for folders on a Mac (see BlockOffline).
+func KeepOffline(folders []string) error { return nil }
+
 // UnblockProgram: nothing is kept in place for one program.
 func UnblockProgram(path string) error { return nil }
 
@@ -167,13 +205,28 @@ func GetStatus() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	n := countRules(out)
+	return Status{Isolated: n > 0, Rules: n}, nil
+}
+
+// countRules counts the rules in what `pfctl -a <anchor> -s rules` printed:
+// the lines that are rules ("pass ...", "block ..."), not what pfctl says
+// about itself. pfctl says "No ALTQ support in kernel" and "ALTQ related
+// functions disabled" on every Mac, and on an anchor that holds nothing,
+// which is ABA's on every Mac it hasn't isolated, "pfctl: DIOCGETRULES:
+// Invalid argument", exiting 0: counted, that made a fresh install say the
+// Mac was ISOLATED (0.11 release test, macOS 26 VM).
+func countRules(out string) int {
 	n := 0
 	for _, l := range strings.Split(out, "\n") {
-		if strings.TrimSpace(l) != "" && !strings.HasPrefix(l, "No ALTQ") && !strings.Contains(l, "ALTQ") {
+		switch f := strings.Fields(l); {
+		case len(f) == 0:
+		case f[0] == "pass" || f[0] == "block" || f[0] == "match" || f[0] == "anchor" ||
+			f[0] == "nat" || f[0] == "rdr" || f[0] == "binat" || f[0] == "scrub":
 			n++
 		}
 	}
-	return Status{Isolated: n > 0, Rules: n}, nil
+	return n
 }
 
 // RemoveAll removes everything ABA ever put in place (uninstall).
@@ -239,3 +292,23 @@ func EnableAdapters(names []string) error {
 	}
 	return nil
 }
+
+// Tidy: nothing is kept in place per connection (CutProcesses closes them).
+func Tidy() error { return nil }
+
+// CutCaught cuts the internet of the processes pids the moment a catch
+// freezes them: frozen, they can't open a connection (the freeze stops
+// every thread, a later one too), so what's left is what they had open,
+// which is closed (CutProcesses).
+func CutCaught(pids []uint32) error {
+	_, err := CutProcesses(pids)
+	return err
+}
+
+// UncutCaught: nothing stays in place per process here.
+func UncutCaught(pids []uint32) {}
+
+// IsCut reports whether the program at path is on a record of programs cut
+// off the network by their file: none is kept here (a Mac cuts only the
+// running processes; Windows' cut is a firewall rule "Not mine" can see).
+func IsCut(path string) bool { return false }

@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -42,14 +41,11 @@ type Dirs struct {
 	OnChange func(c Change)
 	Logf     func(format string, args ...any)
 
-	fd   int
-	wake [2]int
+	group
 
-	mu     sync.Mutex
 	byDir  map[string]string // file handle (type + bytes) -> folder
 	marked map[string]bool   // folder -> marked
 	baits  map[string]bool
-	closed bool
 }
 
 const dirMask = unix.FAN_DELETE | unix.FAN_MOVED_FROM | unix.FAN_MOVED_TO | unix.FAN_ONDIR
@@ -60,9 +56,8 @@ func NewDirs() (*Dirs, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fanotify for folders (Linux 5.9 or later): %w", err)
 	}
-	d := &Dirs{fd: fd, byDir: map[string]string{}, marked: map[string]bool{}, baits: map[string]bool{}}
-	if err := unix.Pipe2(d.wake[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
-		unix.Close(fd)
+	d := &Dirs{byDir: map[string]string{}, marked: map[string]bool{}, baits: map[string]bool{}}
+	if err := d.group.init(fd); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -143,18 +138,6 @@ func (d *Dirs) Sync(baits []string, home string) (errs []error) {
 	return errs
 }
 
-// Close stops Run.
-func (d *Dirs) Close() {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return
-	}
-	d.closed = true
-	d.mu.Unlock()
-	unix.Write(d.wake[1], []byte{1})
-}
-
 func (d *Dirs) logf(format string, args ...any) {
 	if d.Logf != nil {
 		d.Logf(format, args...)
@@ -163,11 +146,10 @@ func (d *Dirs) logf(format string, args ...any) {
 
 // Run reads events until Close.
 func (d *Dirs) Run() {
-	defer func() {
-		unix.Close(d.fd)
-		unix.Close(d.wake[0])
-		unix.Close(d.wake[1])
-	}()
+	if !d.begin() {
+		return
+	}
+	defer d.end()
 	self := int32(os.Getpid())
 	buf := make([]byte, 64<<10)
 	fds := []unix.PollFd{{Fd: int32(d.fd), Events: unix.POLLIN}, {Fd: int32(d.wake[0]), Events: unix.POLLIN}}
@@ -230,11 +212,24 @@ func (d *Dirs) Run() {
 // parse reads the DFID_NAME record of an event: the folder's file handle and
 // the name in it.
 func (d *Dirs) parse(info []byte) (dir, name, handle string, ok bool) {
+	h, name, ok := dfidName(info)
+	if !ok {
+		return "", "", "", false
+	}
+	d.mu.Lock()
+	dir = d.byDir[h]
+	d.mu.Unlock()
+	return dir, name, h, dir != ""
+}
+
+// dfidName reads the DFID_NAME record of an event: the folder's file handle
+// (as handleKey) and the name in it.
+func dfidName(info []byte) (handle, name string, ok bool) {
 	ne := binary.NativeEndian
 	for len(info) >= 4 {
 		typ, size := info[0], int(ne.Uint16(info[2:]))
 		if size < 4 || size > len(info) {
-			return "", "", "", false
+			return "", "", false
 		}
 		rec := info[:size]
 		info = info[size:]
@@ -243,24 +238,21 @@ func (d *Dirs) parse(info []byte) (dir, name, handle string, ok bool) {
 		}
 		// header (4), fsid (8), handle_bytes (4), handle_type (4), handle, name\0
 		if len(rec) < 20 {
-			return "", "", "", false
+			return "", "", false
 		}
 		hb := int(ne.Uint32(rec[12:]))
 		ht := int32(ne.Uint32(rec[16:]))
 		if 20+hb > len(rec) {
-			return "", "", "", false
+			return "", "", false
 		}
 		h := handleKey(ht, rec[20:20+hb])
 		rest := rec[20+hb:]
 		if i := strings.IndexByte(string(rest), 0); i >= 0 {
 			rest = rest[:i]
 		}
-		d.mu.Lock()
-		dir = d.byDir[h]
-		d.mu.Unlock()
-		return dir, string(rest), h, dir != "" && len(rest) > 0
+		return h, string(rest), len(rest) > 0
 	}
-	return "", "", "", false
+	return "", "", false
 }
 
 func (d *Dirs) changed(pid uint32, path string, mask uint64) {

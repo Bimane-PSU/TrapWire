@@ -20,7 +20,6 @@ package winsec
 // Everyone), so uninstalling removes exactly what ABA added.
 
 import (
-	"errors"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,14 +45,8 @@ func folderSACL(dir string) (*windows.ACL, *windows.SECURITY_DESCRIPTOR, error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	sacl, _, err := sd.SACL()
-	if err != nil {
-		if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
-			return nil, sd, nil // no SACL at all
-		}
-		return nil, sd, nil
-	}
-	return sacl, sd, nil
+	sacl, err := auditACL(sd.SACL())
+	return sacl, sd, err
 }
 
 // recorderACEs lists the indexes of ABA's recorder rules in acl.

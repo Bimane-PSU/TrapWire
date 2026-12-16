@@ -10,69 +10,27 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/baits"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/netguard"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+	"github.com/vulnix0x4/a-better-antivirus/internal/people"
 	"github.com/vulnix0x4/a-better-antivirus/internal/svcctl"
 )
 
-// CurrentUser resolves the user being protected: whoever ran the installer,
-// not root, whom it runs as. In order: ABA_USER (a name, to say it outright),
-// the account sudo was called from, the person logged in at the screen.
-func CurrentUser() (config.UserInfo, error) {
-	var u *user.User
-	if name := os.Getenv("ABA_USER"); name != "" {
-		found, err := lookupUser(name)
-		if err != nil {
-			return config.UserInfo{}, fmt.Errorf("ABA_USER=%s: %w", name, err)
-		}
-		u = found
-	}
-	if id := os.Getenv("SUDO_UID"); u == nil && id != "" && id != "0" {
-		u, _ = lookupUser(id)
-	}
-	if u == nil {
-		if uid, ok := consoleUser(); ok && uid != 0 {
-			u, _ = lookupUser(strconv.FormatUint(uint64(uid), 10))
-		}
-	}
-	if u == nil && os.Geteuid() != 0 {
-		u, _ = user.Current()
-	}
-	if u == nil || u.Uid == "0" {
-		return config.UserInfo{}, errors.New("couldn't tell whose files to protect: run it with sudo from that person's account, or name them with ABA_USER=<name>")
-	}
-	home := u.HomeDir
-	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
-		return config.UserInfo{}, fmt.Errorf("%s has no home folder (%s)", u.Username, home)
-	}
-	// Where Mac apps keep their data: the nearest thing to AppData.
-	support := filepath.Join(home, "Library", "Application Support")
-	return config.UserInfo{
-		SID: u.Uid, Name: u.Username, Profile: home,
-		Desktop: filepath.Join(home, "Desktop"), Documents: filepath.Join(home, "Documents"), Downloads: filepath.Join(home, "Downloads"),
-		RoamingAppData: support, LocalAppData: support,
-	}, nil
-}
+// CurrentUser is the person being protected: the person at this computer,
+// not root (whom the installer runs as) or an administrator whose password
+// was typed for them (see package people).
+func CurrentUser() (config.UserInfo, error) { return people.Current() }
 
-func lookupUser(nameOrID string) (*user.User, error) {
-	if _, err := strconv.Atoi(nameOrID); err == nil {
-		return user.LookupId(nameOrID)
-	}
-	return user.Lookup(nameOrID)
-}
-
-func consoleUser() (uint32, bool) { return svcctl.ConsoleUser() }
-
-// cleanupSteps clear away what the first version left: a second copy of the
+// removeOldVersions clear away what the first version left: a second copy of the
 // program ("aba") inside the app bundle.
-func cleanupSteps() []Step {
+func removeOldVersions() []Step {
 	return []Step{{Name: "Tidying the app", Soft: true, Run: func() (string, error) {
 		old := filepath.Join(paths.InstallDir(), paths.CommandName)
 		if _, err := os.Lstat(old); err != nil {
@@ -119,7 +77,7 @@ func restoreSteps() []Step {
 // service has already asked for it once, which is what put "File Access
 // Monitor" in the list; switching it on takes effect at once.
 func permissionSteps() []Step {
-	return []Step{{Name: "Full Disk Access: switch on \"" + paths.ServiceDisplayName + "\" in the window that opens", Soft: true, Run: func() (string, error) {
+	return []Step{{Name: "Full Disk Access: switch on \"" + paths.ServiceDisplayName + "\" (ABA's background service) in the window that opens", Soft: true, Run: func() (string, error) {
 		if svcctl.Watching() {
 			return "already on", nil
 		}
@@ -140,7 +98,7 @@ func permissionSteps() []Step {
 			time.Sleep(500 * time.Millisecond)
 		}
 		svcctl.Send(svcctl.CheckNow)
-		return "", fmt.Errorf("not switched on yet. Until it is, ABA can't see the baits being opened: open System Settings > Privacy & Security > Full Disk Access and switch on \"%s\" (`aba doctor` checks)", paths.ServiceDisplayName)
+		return "", fmt.Errorf("not switched on yet. Until it is, ABA can't see the baits being opened: open System Settings > Privacy & Security > Full Disk Access and switch on \"%s\" (ABA's background service; `aba doctor` checks)", paths.ServiceDisplayName)
 	}}}
 }
 
@@ -192,17 +150,28 @@ func deleteProgramFiles() (string, error) {
 	if err := os.RemoveAll(paths.AppBundle()); err != nil {
 		return "", err
 	}
+	// What the installer package left: its log, and macOS's record that the
+	// package is installed (pkgutil --pkgs).
+	os.Remove(filepath.Join(paths.SupportDir(), "install.log"))
+	// and the lists that sit beside the program here (elsewhere they're in
+	// its folder, gone with it): where baits go, and the mining pools.
+	os.Remove(baits.PlacesFile())
+	os.Remove(filepath.Join(paths.SupportDir(), "miner-pools.txt"))
+	exec.Command("/usr/sbin/pkgutil", "--forget", paths.BundleID+".pkg").Run()
 	os.Remove(paths.SupportDir()) // only if empty: the data folder may be kept
 	return "", nil
 }
 
+// tidyAfterData removes the support folder once the data folder inside it
+// is gone too (uninstall --purge).
+func tidyAfterData() { os.Remove(paths.SupportDir()) }
+
 // scheduleDelete deletes p (see deleteProgramFiles: now always works).
 func scheduleDelete(p string) { os.Remove(p) }
 
-// appSteps: the app bundle is where macOS looks for ABA (Full Disk Access
-// lists it by name); there's no list of installed programs to add it to.
-func appSteps(version string) []Step { return nil }
-func removeAppSteps() []Step         { return nil }
+// labelSteps: no security policy here that cares about the program's label.
+func labelSteps() []Step { return nil }
 
-// RefreshApp: nothing lists ABA's version on macOS.
-func RefreshApp(version string) error { return nil }
+// LabelProgramFiles runs after an update put new program files in place:
+// nothing to label here.
+func LabelProgramFiles() (string, error) { return "", nil }

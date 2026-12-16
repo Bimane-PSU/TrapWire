@@ -2,9 +2,8 @@
 // shares: the error a piece returns on an operating system it hasn't been
 // written for yet.
 //
-// ABA is split into a core that is the same everywhere (the engine, the
-// severity logic, alerts, configuration, the CLI) and a backend per operating
-// system. A backend lives in files named *_windows.go, *_linux.go and
+// ABA has one part that is the same everywhere (the engine, the severity
+// logic, alerts, configuration, the CLI) and a backend per operating system. A backend lives in files named *_windows.go, *_linux.go and
 // *_darwin.go next to the code that calls it. See "Platforms" in
 // CONTRIBUTING.md for what a new one has to provide.
 package platform

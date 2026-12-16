@@ -8,47 +8,79 @@ import (
 	"time"
 
 	"github.com/vulnix0x4/a-better-antivirus/internal/alerts"
-	"github.com/vulnix0x4/a-better-antivirus/internal/autopsy"
+	"github.com/vulnix0x4/a-better-antivirus/internal/classify"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/detect"
 	"github.com/vulnix0x4/a-better-antivirus/internal/evtlog"
+	"github.com/vulnix0x4/a-better-antivirus/internal/hosted"
+	"github.com/vulnix0x4/a-better-antivirus/internal/origin"
 	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
 	"github.com/vulnix0x4/a-better-antivirus/internal/provenance"
+	"github.com/vulnix0x4/a-better-antivirus/internal/safefile"
 )
 
 type fakeOps struct {
 	mu        sync.Mutex
+	offspring map[uint32][]Offspring // Offspring's answers, by PID asked about
 	sigs      map[string]provenance.Result
-	suspended []uint32
-	resumed   []uint32
-	killed    []uint32
-	blocked   []string
-	isolated  int
-	saved     map[string]*alerts.Alert
-	desktop   []string
-	phone     []string
-	retired   []string
-	state     *config.State
-	test      *TestRequest
-	images    map[uint32]string
-	hashes    map[string]string
-	cmdlines  map[uint32]string
-	injected  map[uint32]string
-	elevated  map[uint32]bool
-	gone      map[uint32]bool // exited: no session, no create time
-	slowSig   time.Duration   // Verify takes this long (signature checks can be slow)
-	held      []uint32
-	parents   map[uint32][]procinfo.Ancestor
-	running   map[string][]uint32 // image -> pids running it
-	sideDLL   map[uint32]string
-	// autopsy (if set) is what Autopsy returns; cases and told record the
-	// autopsies asked for and the ones notified.
-	autopsy *alerts.Autopsy
-	cases   []autopsy.Case
-	told    []string
-	// pendingAtAutopsy: whether a test request was still there when each
-	// autopsy began.
-	pendingAtAutopsy []bool
+	modules   []string
+	// modulesIncomplete: Modules says its list isn't complete; fileIDs:
+	// FileID's answers.
+	modulesIncomplete bool
+	fileIDs           map[string]string
+	forensics         func(pid uint32, p *alerts.Process)
+	resolve           func(image, cmdline, cwd, sid string) *hosted.Target
+	examine           func(path string, o safefile.Options) safefile.Facts
+	suspended         []uint32
+	resumed           []uint32
+	killed            []uint32
+	blocked           []string
+	cutPIDs           []uint32
+	isolated          int
+	saved             map[string]*alerts.Alert
+	// firstSaved: each alert as it was first saved (what went out), its
+	// program's details copied: later saves (the look at what it ran,
+	// done in the background) replace saved's entry.
+	firstSaved    map[string]*alerts.Alert
+	desktop       []string
+	onDefault     map[uint32]bool              // processes on the desktop you see (desk tests)
+	shownOrigin   []*origin.Origin             // the program's download mark, as the popup had it
+	longSigs      map[string]provenance.Result // VerifyWithin's answers (else sigs)
+	longChecks    []time.Duration
+	sideBudgets   []time.Duration
+	pendingAtLong []int // state.Pending's length at each long check
+
+	retired    []string
+	state      *config.State
+	test       *TestRequest
+	images     map[uint32]string
+	hashes     map[string]string
+	cmdlines   map[uint32]string
+	recorded   map[uint32]string // RecordedCommandLine's answers (the record of process starts)
+	injected   map[uint32]string
+	injectNote map[uint32]string // InjectedCode's detail with found false
+	elevated   map[uint32]bool
+	gone       map[uint32]bool  // exited: no session, no create time
+	created    map[uint32]int64 // create times (FILETIME) where a test needs real ones; else 1
+	slowSig    time.Duration    // Verify takes this long (signature checks can be slow)
+	held       []uint32
+	parents    map[uint32][]procinfo.Ancestor
+	// lineage: what the record of process starts says started each
+	// process (Lineage); lineageAsked: the PIDs it was asked about.
+	lineage      map[uint32][]procinfo.Ancestor
+	lineageAsked []uint32
+	// origins: what the record of process starts says really made each
+	// process (Origin), where a test sets it.
+	origins map[uint32]originAnswer
+	// starts: when each process that has exited started, and its program,
+	// as the record of process starts saw it (StartOf).
+	starts     map[uint32]procinfo.Ancestor
+	siblings   map[uint32][]procinfo.Ancestor    // what an exited parent started around a process
+	exited     map[uint32]procinfo.ExitedProcess // ExitedInfo's answers
+	running    map[string][]uint32               // image -> pids running it
+	sideDLL    map[uint32]string
+	sideUnsure map[uint32]string
+	sideWhy    map[uint32]string
 	// browsers: the browser instance each process belongs to (none: it has
 	// exited); visible: whether that instance shows a window (absent:
 	// unknown); onVisible runs when the engine asks.
@@ -56,13 +88,17 @@ type fakeOps struct {
 	visible   map[uint32]bool // by main pid
 	onVisible func()
 	asked     int // window checks
-	logf      func(format string, a ...any)
+	// holders: who holds a handle that could put code into each process
+	holders  map[uint32][]procinfo.Holder
+	children map[uint32][]uint32 // pid -> the processes it started (SuspendTreeSparing)
+	session0 map[uint32]bool     // runs in no person's session (a service, a SYSTEM task)
+	logf     func(format string, a ...any)
 }
 
 func newFake() *fakeOps {
 	return &fakeOps{images: map[uint32]string{}, sigs: map[string]provenance.Result{}, saved: map[string]*alerts.Alert{}, state: config.NewState(),
-		hashes: map[string]string{}, cmdlines: map[uint32]string{}, injected: map[uint32]string{}, elevated: map[uint32]bool{}, gone: map[uint32]bool{},
-		parents: map[uint32][]procinfo.Ancestor{}, running: map[string][]uint32{}, sideDLL: map[uint32]string{},
+		offspring: map[uint32][]Offspring{}, hashes: map[string]string{}, cmdlines: map[uint32]string{}, injected: map[uint32]string{}, injectNote: map[uint32]string{}, elevated: map[uint32]bool{}, gone: map[uint32]bool{},
+		parents: map[uint32][]procinfo.Ancestor{}, lineage: map[uint32][]procinfo.Ancestor{}, running: map[string][]uint32{}, sideDLL: map[uint32]string{}, sideUnsure: map[uint32]string{}, sideWhy: map[uint32]string{}, longSigs: map[string]provenance.Result{},
 		browsers: map[uint32]*procinfo.BrowserInstance{}, visible: map[uint32]bool{}}
 }
 
@@ -76,34 +112,112 @@ func (f *fakeOps) CreateTime(pid uint32) int64 {
 	if f.gone[pid] {
 		return 0
 	}
+	if c, ok := f.created[pid]; ok {
+		return c
+	}
 	return 1
 }
 func (f *fakeOps) Verify(p string) provenance.Result {
 	time.Sleep(f.slowSig)
 	return f.sigs[p]
 }
+func (f *fakeOps) VerifyWithin(p string, d time.Duration) provenance.Result {
+	f.mu.Lock()
+	f.longChecks = append(f.longChecks, d)
+	f.pendingAtLong = append(f.pendingAtLong, len(f.state.Pending))
+	r, ok := f.longSigs[p]
+	f.mu.Unlock()
+	if !ok {
+		return f.sigs[p]
+	}
+	return r
+}
 func (f *fakeOps) SuspendTree(pid uint32) ([]uint32, error) {
 	f.suspended = append(f.suspended, pid)
 	return []uint32{pid, pid + 1}, nil
 }
-func (f *fakeOps) Resume(p []uint32)                      { f.resumed = append(f.resumed, p...) }
-func (f *fakeOps) KillTree(pid uint32) error              { f.killed = append(f.killed, pid); return nil }
-func (f *fakeOps) Forensics(uint32, *alerts.Process)      {}
-func (f *fakeOps) BlockProgram(p string) error            { f.blocked = append(f.blocked, p); return nil }
-func (f *fakeOps) Isolate() error                         { f.isolated++; return nil }
-func (f *fakeOps) DisableAdapters() ([]string, error)     { return []string{"Wi-Fi"}, nil }
-func (f *fakeOps) SaveAlert(a *alerts.Alert) error        { f.saved[a.ID] = a; return nil }
-func (f *fakeOps) NotifyDesktop(a *alerts.Alert)          { f.desktop = append(f.desktop, a.ID) }
-func (f *fakeOps) NotifyPhone(a *alerts.Alert)            { f.phone = append(f.phone, a.ID) }
-func (f *fakeOps) RetireDecoy(id, why string)             { f.retired = append(f.retired, id) }
-func (f *fakeOps) PendingTest() *TestRequest              { return f.test }
-func (f *fakeOps) ClearTest()                             { f.test = nil }
-func (f *fakeOps) UserSession(pid uint32) bool            { return !f.gone[pid] }
-func (f *fakeOps) Elevated(pid uint32) bool               { return pid == 777 || f.elevated[pid] }
-func (f *fakeOps) Hash(img string) string                 { return f.hashes[img] }
-func (f *fakeOps) CommandLine(pid uint32) string          { return f.cmdlines[pid] }
-func (f *fakeOps) InjectedCode(pid uint32) (string, bool) { d, ok := f.injected[pid]; return d, ok }
-func (f *fakeOps) IsSelf(img string) bool                 { return strings.HasSuffix(strings.ToLower(img), `\aba.exe`) }
+func (f *fakeOps) Resume(p []uint32) { f.resumed = append(f.resumed, p...) }
+func (f *fakeOps) KillTree(pid uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, pid)
+	return nil
+}
+func (f *fakeOps) Forensics(pid uint32, p *alerts.Process) {
+	if f.forensics != nil {
+		f.forensics(pid, p)
+	}
+}
+func (f *fakeOps) Modules(uint32) ([]string, bool) { return f.modules, !f.modulesIncomplete }
+func (f *fakeOps) FileID(p string) (string, bool) {
+	if id, ok := f.fileIDs[p]; ok {
+		return id, true
+	}
+	return "", false
+}
+func (f *fakeOps) Resolve(image, cmdline, cwd, sid string) *hosted.Target {
+	if f.resolve != nil {
+		return f.resolve(image, cmdline, cwd, sid)
+	}
+	return nil
+}
+func (f *fakeOps) Examine(p string, o safefile.Options) safefile.Facts {
+	if f.examine != nil {
+		return f.examine(p, o)
+	}
+	f.mu.Lock()
+	sig, h := f.sigs[p], f.hashes[p]
+	f.mu.Unlock()
+	return safefile.Facts{SHA256: h, Signature: &sig}
+}
+func (f *fakeOps) BlockProgram(p string) error { f.blocked = append(f.blocked, p); return nil }
+func (f *fakeOps) CutProcesses(pids []uint32) (bool, error) {
+	f.cutPIDs = append(f.cutPIDs, pids...)
+	return false, nil
+}
+func (f *fakeOps) Isolate() error                     { f.isolated++; return nil }
+func (f *fakeOps) DisableAdapters() ([]string, error) { return []string{"Wi-Fi"}, nil }
+func (f *fakeOps) SaveAlert(a *alerts.Alert) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saved[a.ID] = a
+	if f.firstSaved == nil {
+		f.firstSaved = map[string]*alerts.Alert{}
+	}
+	if _, ok := f.firstSaved[a.ID]; !ok {
+		cp := *a
+		if a.Process != nil {
+			p := *a.Process
+			if p.Hosted != nil {
+				h := *p.Hosted
+				p.Hosted = &h
+			}
+			cp.Process = &p
+		}
+		f.firstSaved[a.ID] = &cp
+	}
+	return nil
+}
+func (f *fakeOps) NotifyDesktop(a *alerts.Alert) {
+	f.desktop = append(f.desktop, a.ID)
+	if a.Process != nil {
+		f.shownOrigin = append(f.shownOrigin, a.Process.Origin)
+	}
+}
+func (f *fakeOps) RetireDecoy(id, why string)    { f.retired = append(f.retired, id) }
+func (f *fakeOps) PendingTest() *TestRequest     { return f.test }
+func (f *fakeOps) ClearTest()                    { f.test = nil }
+func (f *fakeOps) UserSession(pid uint32) bool   { return !f.gone[pid] && !f.session0[pid] }
+func (f *fakeOps) Elevated(pid uint32) bool      { return pid == 777 || f.elevated[pid] }
+func (f *fakeOps) Hash(img string) string        { return f.hashes[img] }
+func (f *fakeOps) CommandLine(pid uint32) string { return f.cmdlines[pid] }
+func (f *fakeOps) InjectedCode(pid uint32) (string, bool) {
+	if d, ok := f.injected[pid]; ok {
+		return d, true
+	}
+	return f.injectNote[pid], false
+}
+func (f *fakeOps) IsSelf(img string) bool { return strings.HasSuffix(strings.ToLower(img), `\aba.exe`) }
 func (f *fakeOps) Logf(format string, a ...any) {
 	if f.logf != nil {
 		f.logf(format, a...)
@@ -111,10 +225,52 @@ func (f *fakeOps) Logf(format string, a ...any) {
 }
 func (f *fakeOps) Hold(pids []uint32)                       { f.held = append(f.held, pids...) }
 func (f *fakeOps) Ancestors(pid uint32) []procinfo.Ancestor { return f.parents[pid] }
-func (f *fakeOps) RunningImage(path string) []uint32        { return f.running[path] }
-func (f *fakeOps) SideLoaded(pid uint32, _ string) (string, bool) {
-	d, ok := f.sideDLL[pid]
-	return d, ok
+func (f *fakeOps) Origin(pid uint32, _ int64) (procinfo.Ancestor, bool, bool, bool) {
+	a, ok := f.origins[pid]
+	if !ok {
+		return procinfo.Ancestor{}, false, false, false
+	}
+	return a.real, a.faked, a.confirmed, true
+}
+func (f *fakeOps) Offspring(pid uint32, _ int64) []Offspring { return f.offspring[pid] }
+func (f *fakeOps) Lineage(pid uint32, _ int64) []procinfo.Ancestor {
+	f.mu.Lock()
+	f.lineageAsked = append(f.lineageAsked, pid)
+	f.mu.Unlock()
+	return f.lineage[pid]
+}
+func (f *fakeOps) RecordedCommandLine(pid uint32, _ int64) string { return f.recorded[pid] }
+func (f *fakeOps) StartOf(pid uint32, _ time.Time) (int64, string) {
+	a, ok := f.starts[pid]
+	if !ok {
+		return 0, ""
+	}
+	return a.CreateTime, a.Image
+}
+func (f *fakeOps) Siblings(pid uint32) []procinfo.Ancestor { return f.siblings[pid] }
+
+// ExitedInfo is what's left of an exited process its starter still holds
+// (see readergone.go): f.exited's.
+func (f *fakeOps) ExitedInfo(pid uint32) (procinfo.ExitedProcess, bool) {
+	x, ok := f.exited[pid]
+	return x, ok
+}
+func (f *fakeOps) RunningImage(path string) []uint32 { return f.running[path] }
+func (f *fakeOps) SideLoaded(pid uint32, _ string, d time.Duration) (string, string, string) {
+	f.mu.Lock()
+	f.sideBudgets = append(f.sideBudgets, d)
+	f.mu.Unlock()
+	if u, ok := f.sideUnsure[pid]; ok {
+		return "", "", u
+	}
+	if f.sideDLL[pid] == "" {
+		return "", "", ""
+	}
+	why := f.sideWhy[pid]
+	if why == "" {
+		why = "it isn't signed"
+	}
+	return f.sideDLL[pid], why, ""
 }
 func (f *fakeOps) SuspendMore(root uint32, already []uint32) []uint32 {
 	for _, p := range already {
@@ -127,26 +283,41 @@ func (f *fakeOps) SuspendMore(root uint32, already []uint32) []uint32 {
 }
 func (f *fakeOps) UpdateState(fn func(*config.State) error) error { return fn(f.state) }
 
-func (f *fakeOps) Autopsy(c autopsy.Case) *alerts.Autopsy {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.cases = append(f.cases, c)
-	f.pendingAtAutopsy = append(f.pendingAtAutopsy, f.test != nil)
-	return f.autopsy
-}
-
-func (f *fakeOps) NotifyAutopsy(a *alerts.Alert) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.told = append(f.told, a.ID)
-}
-
 func (f *fakeOps) Browser(pid uint32, image string) (*procinfo.BrowserInstance, error) {
 	if b := f.browsers[pid]; b != nil && !f.gone[pid] {
 		cp := *b
 		return &cp, nil
 	}
 	return nil, procinfo.ErrGone
+}
+
+func (f *fakeOps) HandleHolders(pids []uint32) []procinfo.Holder {
+	var out []procinfo.Holder
+	for _, p := range pids {
+		for _, h := range f.holders[p] {
+			h.Target = p
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// SuspendTreeSparing walks the real-looking tree in f.children (root, then
+// what it started, and so on), freezing what spare doesn't keep.
+func (f *fakeOps) SuspendTreeSparing(root uint32, spare func(pid uint32, image string) bool) []uint32 {
+	var out []uint32
+	var walk func(p uint32)
+	walk = func(p uint32) {
+		if !f.gone[p] && !spare(p, f.images[p]) {
+			f.suspended = append(f.suspended, p)
+			out = append(out, p)
+		}
+		for _, c := range f.children[p] {
+			walk(c)
+		}
+	}
+	walk(root)
+	return out
 }
 
 func (f *fakeOps) VisibleWindow(pids []uint32) (bool, bool) {
@@ -161,69 +332,6 @@ func (f *fakeOps) VisibleWindow(pids []uint32) (bool, bool) {
 		}
 	}
 	return false, false
-}
-
-// The autopsy runs once the alert is out, with what it needs copied out of
-// the alert, and only a read of real data is notified again.
-func TestAutopsyAfterTheAlert(t *testing.T) {
-	e, f := setup("balanced")
-	f.autopsy = &alerts.Autopsy{Answer: alerts.AnswerRead, Headline: "It opened your Chrome."}
-	img := `C:\Users\bob\AppData\Local\Temp\x\stealer.exe`
-	e.HandleAccess(ev(100, img, desktopBait, 1))
-	var told int
-	for i := 0; i < 100; i++ {
-		f.mu.Lock()
-		told = len(f.told)
-		f.mu.Unlock()
-		if told > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.cases) != 1 || f.cases[0].PID != 100 || f.cases[0].Image != img || len(f.cases[0].Frozen) == 0 {
-		t.Fatalf("cases = %+v", f.cases)
-	}
-	if told != 1 || len(f.desktop) != 1 {
-		t.Fatalf("told %d, desktop %v", told, f.desktop)
-	}
-	for _, a := range f.saved {
-		if a.Autopsy == nil || a.Autopsy.Answer != alerts.AnswerRead {
-			t.Errorf("saved alert has no autopsy: %+v", a.Autopsy)
-		}
-	}
-
-	// A signed program merely noted: no autopsy.
-	e, f = setup("balanced")
-	signed := `C:\Program Files\Backup\backup.exe`
-	f.sigs[signed] = provenance.Result{Signed: true, Valid: true, Signer: "Backup Inc"}
-	e.HandleAccess(ev(200, signed, desktopBait, 1))
-	time.Sleep(50 * time.Millisecond)
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.cases) != 0 {
-		t.Errorf("an autopsy of a program that wasn't caught: %+v", f.cases)
-	}
-}
-
-// A test's request is cleared before its autopsy starts: the autopsy takes a
-// second or two, `aba test` returns as soon as it has its alert, and the next
-// test (`aba clipboard test` right after it) writes a request of its own that
-// a late clear would wipe.
-func TestTestRequestClearedBeforeItsAutopsy(t *testing.T) {
-	e, f := setup("balanced")
-	f.autopsy = &alerts.Autopsy{Answer: alerts.AnswerNoSign}
-	f.test = &TestRequest{PID: 100}
-	e.HandleAccess(ev(100, `C:\Users\bob\AppData\Local\Temp\aba-test-1.exe`, desktopBait, 1))
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.pendingAtAutopsy) != 1 {
-		t.Fatalf("autopsies of the test reader: %d", len(f.pendingAtAutopsy))
-	}
-	if f.pendingAtAutopsy[0] {
-		t.Error("the test request was still there when the autopsy began")
-	}
 }
 
 const desktopBait = `C:\Users\bob\Desktop\passwords.txt`
@@ -279,8 +387,8 @@ func TestStealerIsFrozenAndBlocked(t *testing.T) {
 	if len(f.resumed) != 0 || len(f.blocked) != 1 || f.isolated != 0 {
 		t.Fatalf("ops: resumed=%v blocked=%v isolated=%d", f.resumed, f.blocked, f.isolated)
 	}
-	if len(f.state.Frozen) != 2 || len(f.state.Blocked) != 1 || len(f.phone) != 1 || len(f.desktop) != 1 {
-		t.Fatalf("state/notify: %+v phone=%v", f.state, f.phone)
+	if len(f.state.Frozen) != 2 || len(f.state.Blocked) != 1 || len(f.desktop) != 1 {
+		t.Fatalf("state/notify: %+v", f.state)
 	}
 	// The same stealer reading a second bait joins the same alert, no new responses.
 	e.HandleAccess(ev(100, img, `C:\Users\bob\AppData\Roaming\discord\Local Storage\leveldb\000005.ldb`, 1))
@@ -314,10 +422,14 @@ func TestHelpersFrozenOnlyWithAStealer(t *testing.T) {
 	}
 }
 
+// A signed program in your own folders, of no kind ABA knows (VS Code
+// would be a text editor, whose reads of your password list are a note:
+// see docs/what-it-touched.md), is a warning: frozen while it's checked,
+// then let go.
 func TestSignedUserFolderAppIsUnfrozen(t *testing.T) {
 	e, f := setup("balanced")
-	img := `C:\Users\bob\AppData\Local\Programs\Microsoft VS Code\Code.exe`
-	f.sigs[img] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	img := `C:\Users\bob\AppData\Local\Programs\SyncTool\sync.exe`
+	f.sigs[img] = provenance.Result{Signed: true, Valid: true, Signer: "Sync Corp"}
 	e.HandleAccess(ev(200, img, desktopBait, 1))
 	a := only(f)
 	if a.Tier != config.TierWarn || len(f.suspended) != 1 || len(f.resumed) != 2 || len(f.state.Frozen) != 0 || len(f.blocked) != 0 {
@@ -333,28 +445,19 @@ func TestStrictIsolates(t *testing.T) {
 	}
 }
 
-func TestLearningModeStillStopsCritical(t *testing.T) {
+// Strict freezes suspicious readers from the start (there's no learning
+// period any more: switching to Strict shows what it would freeze first).
+func TestStrictFreezesWarnRightAway(t *testing.T) {
 	e, f := setup("strict")
-	e.cfg.LearningUntil = time.Now().Add(time.Hour)
-	e.HandleAccess(ev(300, `C:\Users\bob\Downloads\crack.exe`, desktopBait, 1))
-	a := only(f)
-	if len(f.suspended) == 0 || f.isolated != 1 || a.Learning {
-		t.Fatalf("critical reader must be stopped even while learning: %+v", a)
-	}
-}
-
-func TestLearningModeHoldsBackWarn(t *testing.T) {
-	e, f := setup("strict") // strict freezes warn-tier readers
-	e.cfg.LearningUntil = time.Now().Add(time.Hour)
 	img := `C:\Users\bob\AppData\Local\Programs\SyncTool\sync.exe`
 	f.sigs[img] = provenance.Result{Signed: true, Valid: true, Signer: "Sync Corp"}
 	e.HandleAccess(ev(300, img, desktopBait, 1))
 	a := only(f)
-	if a.Tier != config.TierWarn || len(f.state.Frozen) != 0 || len(a.Actions) != 0 || !a.Learning {
-		t.Fatalf("learning mode should only alert on warn: %+v", a)
+	if a.Tier != config.TierWarn || len(f.suspended) == 0 || !a.Did(config.ActionFreeze) {
+		t.Fatalf("strict should freeze a suspicious reader: %+v", a)
 	}
 	if len(f.desktop) != 1 {
-		t.Fatal("learning alerts must still reach the desktop (one-click trust)")
+		t.Fatal("the alert must still reach the desktop (one-click trust)")
 	}
 }
 
@@ -400,6 +503,24 @@ func TestIgnoredAndUnrelatedEvents(t *testing.T) {
 	e.HandleAccess(ev(5, def, desktopBait, 1))
 	if len(f.saved) != 0 || len(f.suspended) != 0 {
 		t.Fatalf("should be silent: alerts=%d suspended=%v", len(f.saved), f.suspended)
+	}
+}
+
+// Round 5: a bait read by a program ABA ignores is told to the backup
+// tripwire (QuietRead: no quick re-arm after it); a judged reader's isn't.
+func TestIgnoredReadIsToldAsQuiet(t *testing.T) {
+	e, f := setup("strict")
+	var quiet []string
+	e.QuietRead = func(p string) { quiet = append(quiet, p) }
+	def := `C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.1-0\MsMpEng.exe`
+	f.sigs[def] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	e.HandleAccess(ev(5, def, desktopBait, 1))
+	if len(quiet) != 1 || quiet[0] != desktopBait {
+		t.Fatalf("ignored reader: %v", quiet)
+	}
+	e.HandleAccess(ev(500, `C:\Users\bob\Downloads\x.exe`, desktopBait, 1))
+	if len(quiet) != 1 {
+		t.Fatalf("a judged reader told as quiet: %v", quiet)
 	}
 }
 
@@ -645,12 +766,14 @@ func TestRewritingFolderAfterFolderIsRansomware(t *testing.T) {
 	}
 
 	// Reading in two folders isn't rewriting them (a backup, a search).
+	// (Round 3: your bait files count per folder, so the second folder's
+	// read is held by the budget: never as ransomware.)
 	e, f = withDocs()
 	f.sigs[tool] = signed
 	e.HandleAccess(ev(1602, tool, desktopBait, 1))
 	e.HandleAccess(ev(1602, tool, docs, 1))
 	for _, a := range f.saved {
-		if a.Tier == config.TierCritical {
+		if strings.HasPrefix(a.Title, "Possible ransomware") {
 			t.Fatalf("reads in two folders: %+v", a)
 		}
 	}
@@ -718,12 +841,10 @@ func TestInstantFreezeDecisions(t *testing.T) {
 	if e.DecideInstant(999, desktopBait) {
 		t.Error("never ourselves")
 	}
-	e.cfg.LearningUntil = time.Now().Add(time.Hour)
 	f.images[101] = stealer
 	if !e.DecideInstant(101, desktopBait) {
-		t.Error("learning mode must still freeze critical readers")
+		t.Error("a critical reader is frozen")
 	}
-	e.cfg.LearningUntil = time.Time{}
 	e.cfg.InstantFreeze = false
 	if e.DecideInstant(100, desktopBait) {
 		t.Error("instant freeze switched off")
@@ -776,12 +897,50 @@ func TestEventLogPathDoesNotDoubleFreezeInstantCatch(t *testing.T) {
 	}
 }
 
+// Windows hands an ended process's number to the next one within seconds.
+// A process the instant path froze (and that was then killed) mustn't make
+// the next program with its number count as handled already: in CI a link
+// reader got the number of the reader killed 11 s before, and its read
+// through a hard link raised no alert at all.
+func TestClaimIsntInheritedByAReusedPID(t *testing.T) {
+	e, f := setup("balanced")
+	img := `C:\Users\bob\AppData\Local\Temp\x\stealer.exe`
+	f.images[100] = img
+	f.created = map[uint32]int64{100: 1111}
+	if !e.DecideInstant(100, desktopBait) {
+		t.Fatal("should be claimed and frozen by the instant path")
+	}
+	e.HandleOpen(100, desktopBait, time.Now(), []uint32{100})
+	// Killed; another program starts and gets the same number.
+	f.created[100] = 2222
+	f.suspended = nil
+	e.HandleAccess(ev(100, img, desktopBait, 1))
+	if len(f.saved) != 2 || len(f.suspended) != 1 {
+		t.Fatalf("the new process was taken for the one already caught: alerts=%d suspended=%v", len(f.saved), f.suspended)
+	}
+	// And its own instant decision isn't refused as "already being handled".
+	f.created[100] = 3333
+	if ok, why := e.DecideInstantWhy(100, desktopBait); !ok {
+		t.Fatalf("a third process with the number wasn't decided on its own: %s", why)
+	}
+}
+
+// What this protected (a CI hang: ABA's own elevated CLI frozen inside a
+// bait's open) holds by the service's identity now (round 2, 2026-12-14,
+// V03): the service, which does all bait upkeep, the command line's
+// included, never instant-freezes itself. An `aba` command run from a build
+// folder is judged like any program; it no longer opens baits while the
+// service runs.
 func TestInstantSkipsSelf(t *testing.T) {
 	e, f := setup("balanced")
-	f.images[100] = `D:\a\build\dist\aba.exe` // ABA's own CLI run from a build folder (CI hang)
-	f.elevated[100] = true                    // ABA's tooling that touches baits runs as administrator
-	if ok, why := e.DecideInstantWhy(100, desktopBait); ok {
-		t.Errorf("ABA must never instant-freeze itself (e.g. `aba doctor`): %s", why)
+	f.images[e.SelfPID] = `C:\Program Files\File Access Monitor\aba.exe`
+	if ok, why := e.DecideInstantWhy(e.SelfPID, desktopBait); ok {
+		t.Errorf("ABA must never instant-freeze itself: %s", why)
+	}
+	f.images[100] = `D:\a\build\dist\aba.exe`
+	f.elevated[100] = true
+	if _, why := e.DecideInstantWhy(100, desktopBait); strings.Contains(why, "ABA's own") {
+		t.Errorf("a copy of ABA let go as ABA's own: %s", why)
 	}
 	f.test = &TestRequest{PID: 100}
 	if !e.DecideInstant(100, desktopBait) {
@@ -789,7 +948,7 @@ func TestInstantSkipsSelf(t *testing.T) {
 	}
 }
 
-// Lab, real stealers: Umbral asks for administrator rights, Blank Grabber
+// Test, real stealers: Umbral asks for administrator rights, Blank Grabber
 // takes them without a prompt (through ComputerDefaults.exe). Both then went
 // through the baits as administrator, and instant freeze let every open
 // through for that reason alone: they were frozen by the event log, about a
@@ -818,6 +977,46 @@ func TestInstantFreezesElevatedStealers(t *testing.T) {
 	e.HandleAccess(ev(777, umbral, chromeBait, 1))
 	if len(f.suspended) != n {
 		t.Fatalf("frozen twice: %v", f.suspended)
+	}
+}
+
+// Test, real Salat Stealer (v0.12.0): it wrote a copy of itself to
+// AppData\Local\Publishers\msedge.exe and started it as a SYSTEM service.
+// Instant freeze let every program in session 0 through, so that copy read
+// the wallet baits for 15 s until the event log froze it. An unsigned
+// "service" from a folder anyone can write to is judged inside the open now;
+// real services (signed, or in Program Files / Windows) still go to the
+// event log.
+func TestInstantFreezesStealerRunningAsService(t *testing.T) {
+	e, f := setup("balanced")
+	e.cfg.InstantFreeze = true
+	dropped := `C:\Users\bob\AppData\Local\Publishers\msedge.exe`
+	f.images[3001] = dropped
+	f.session0 = map[uint32]bool{3001: true, 3002: true, 3003: true, 3004: true}
+	f.elevated[3001] = true
+	if ok, why := e.DecideInstantWhy(3001, metamaskBait); !ok {
+		t.Fatalf("an unsigned program from AppData running as a service: frozen inside the open, got %s", why)
+	}
+
+	signed := `C:\ProgramData\Vendor\agent.exe`
+	f.images[3002] = signed
+	f.elevated[3002] = true
+	f.sigs[signed] = provenance.Result{Signed: true, Valid: true, Signer: "Vendor Inc"}
+	if ok, why := e.DecideInstantWhy(3002, desktopBait); ok {
+		t.Fatalf("a signed service: left to the event log, got %s", why)
+	}
+	pf := `C:\Program Files\Vendor\svc.exe`
+	f.images[3003] = pf
+	f.elevated[3003] = true
+	if ok, why := e.DecideInstantWhy(3003, desktopBait); ok {
+		t.Fatalf("an unsigned service in Program Files (only admins put it there): left to the event log, got %s", why)
+	}
+	forged := `C:\Users\bob\AppData\Roaming\svc.exe`
+	f.images[3004] = forged
+	f.elevated[3004] = true
+	f.sigs[forged] = provenance.Result{Signed: true, Valid: false, Error: "The digital signature of the object did not verify."}
+	if ok, why := e.DecideInstantWhy(3004, desktopBait); !ok {
+		t.Fatalf("a service from AppData with a broken signature: frozen inside the open, got %s", why)
 	}
 }
 
@@ -875,7 +1074,7 @@ func TestInstantRefreezeIsTracked(t *testing.T) {
 	e.HandleOpen(100, desktopBait, time.Now(), []uint32{100})
 	f.state.Frozen = nil // user resumed it (`aba resume`), a while later
 	e.mu.Lock()
-	e.claimed[100] = time.Now().Add(-claimDedupe)
+	e.claimed[100] = pidMark{at: time.Now().Add(-claimDedupe)}
 	e.mu.Unlock()
 	e.DecideInstant(100, desktopBait)
 	e.HandleOpen(100, `C:\Users\bob\AppData\Roaming\discord\Local Storage\leveldb\000005.ldb`, time.Now(), []uint32{100})
@@ -899,7 +1098,9 @@ func TestSweepCatchesInjectedTrustedApp(t *testing.T) {
 	e, f := setup("balanced")
 	// You trusted OpenCode for ~/.aws. Code injected into it then goes after
 	// Discord and Chrome: the trust doesn't cover those, and reading three
-	// apps' data is a sweep, so it's stopped whatever it is.
+	// apps' data is a sweep, so it's stopped whatever it is. (Your own
+	// files, then a chat app's login, within a minute, are two unrelated
+	// kinds of secrets: that's a sweep of kinds already.)
 	oc := `C:\Users\bob\AppData\Roaming\npm\node_modules\opencode-ai\bin\opencode.exe`
 	f.sigs[oc] = provenance.Result{Signed: true, Valid: true, Signer: "Anomaly Innovations, Inc."}
 	e.cfg.Ignore = []config.IgnoreRule{{Path: `C:\Users\*\AppData\Roaming\npm\**\opencode.exe`, Signer: "Anomaly", Baits: []string{"aws"}}}
@@ -909,16 +1110,18 @@ func TestSweepCatchesInjectedTrustedApp(t *testing.T) {
 		t.Fatal("trusted read of ~/.aws should be silent")
 	}
 	e.HandleAccess(ev(800, oc, discordBait, 1))
-	if a := only(f); a == nil || a.Tier != config.TierWarn {
-		t.Fatalf("second bait: %+v", a)
+	a := only(f)
+	if a == nil || a.Tier != config.TierCritical || len(a.Verdict.Swept) != 2 || !a.Did(config.ActionFreeze) || !a.Did(config.ActionBlockProgram) {
+		t.Fatalf("sweep of kinds must be critical and stopped: %+v", a)
 	}
-	e.HandleAccess(ev(800, oc, chromeBait, 1))
-	a := lastAlert(f)
-	if a.Tier != config.TierCritical || len(a.Verdict.Swept) != 3 || !a.Did(config.ActionFreeze) || !a.Did(config.ActionBlockProgram) {
-		t.Fatalf("sweep must be critical and stopped: %+v", a)
-	}
-	if !strings.Contains(a.Summary, "3 different apps") {
+	if !strings.Contains(a.Summary, "unrelated kinds of secrets") {
 		t.Fatalf("summary: %s", a.Summary)
+	}
+	// (The trusted read of ~/.aws made no alert line: the alert lists
+	// Discord, then Chrome.)
+	e.HandleAccess(ev(800, oc, chromeBait, 1))
+	if b := lastAlert(f).Baits; len(f.saved) != 1 || len(b) != 2 || b[len(b)-1].ID != "chrome" {
+		t.Fatalf("the third joins the alert: %d alerts, %+v", len(f.saved), b)
 	}
 }
 
@@ -934,12 +1137,14 @@ func TestSweepByWindowsProgram(t *testing.T) {
 	e, f := setup("balanced")
 	exp := `C:\Windows\explorer.exe`
 	f.sigs[exp] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Windows"}
-	for _, b := range []string{discordBait, chromeBait, metamaskBait} {
+	// (Round 2, 2026-12-14: held at the second app's data, past its one
+	// look, before it's a sweep at the third.)
+	for _, b := range []string{discordBait, chromeBait} {
 		e.HandleAccess(ev(900, exp, b, 1))
 	}
 	a := lastAlert(f)
-	if a.Tier != config.TierCritical || len(a.Verdict.Swept) != 3 {
-		t.Fatalf("explorer sweeping baits: %+v", a)
+	if a.Tier != config.TierCritical || a.Verdict.Budget == nil {
+		t.Fatalf("explorer going through baits: %+v", a)
 	}
 	if len(f.suspended) != 0 || len(f.blocked) != 1 {
 		t.Fatalf("explorer is never frozen, but its network is cut: suspended=%v blocked=%v", f.suspended, f.blocked)
@@ -976,8 +1181,22 @@ func TestInstantSweep(t *testing.T) {
 	code := `C:\Users\bob\AppData\Local\Programs\Microsoft VS Code\Code.exe`
 	f.images[200] = code
 	f.sigs[code] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	if e.DecideInstant(200, discordBait) {
+		t.Fatal("a signed app opening one bait is only a warning in balanced")
+	}
+	// (Round 2, 2026-12-14: its second app's bait is past its one look,
+	// held before it reads, as the third in a row was.)
+	if !e.DecideInstant(200, chromeBait) {
+		t.Fatal("second app's bait: freeze before it reads")
+	}
+	// The sweep rule, for a program you let run today: the third.
+	e, f = setup("balanced")
+	e.cfg.InstantFreeze = true
+	f.images[200] = code
+	f.sigs[code] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	letRun(e, f, 200)
 	if e.DecideInstant(200, discordBait) || e.DecideInstant(200, chromeBait) {
-		t.Fatal("a signed app opening one or two baits is only a warning in balanced")
+		t.Fatal("a signed app you let run opening one or two baits")
 	}
 	if !e.DecideInstant(200, metamaskBait) {
 		t.Fatal("third app's bait in a row: freeze before it reads")
@@ -987,9 +1206,13 @@ func TestInstantSweep(t *testing.T) {
 func TestSweepSuspect(t *testing.T) {
 	e, f := setup("balanced")
 	e.cfg.InstantFreeze = true
-	find := `C:\Windows\System32\find.exe`
+	// (A signed program in your folders: only a warning for each app's
+	// data. A part of Windows, find.exe as this test had it, is held at
+	// the first app's data now: see classify's nobusiness_windows.go.)
+	find := `C:\Users\bob\AppData\Local\Programs\Tool\find.exe`
 	f.images[300], f.images[301] = find, find
-	f.sigs[find] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Windows"}
+	f.sigs[find] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	letRun(e, f, 300) // (the sweep's rules: the budget holds its second app, see budget.go)
 	if e.SweepSuspect(metamaskBait, []uint32{300}) != 0 {
 		t.Fatal("nothing read yet: no suspect")
 	}
@@ -1017,9 +1240,11 @@ func TestInjectedWindowsProgramIsCritical(t *testing.T) {
 	e, f := setup("balanced")
 	np := `C:\Windows\System32\notepad.exe`
 	f.sigs[np] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Windows"}
+	// (Notepad and your password list: a text editor opening a text file,
+	// a note. See docs/what-it-touched.md.)
 	e.HandleAccess(ev(1100, np, desktopBait, 1))
-	if a := only(f); a.Tier != config.TierWarn {
-		t.Fatalf("clean notepad opening a bait: %+v", a)
+	if a := only(f); a.Tier != config.TierInfo || len(f.suspended) != 0 {
+		t.Fatalf("clean notepad opening a bait: %+v (suspended %v)", a, f.suspended)
 	}
 	f.injected[1200] = "it's running a whole program from memory that isn't backed by any file on disk (412 KB): code was injected into it"
 	e.HandleAccess(ev(1200, np, discordBait, 1))
@@ -1036,6 +1261,17 @@ func TestInjectedWindowsProgramIsCritical(t *testing.T) {
 	e2.HandleAccess(ev(1300, np, discordBait, 1))
 	if a := only(f2); a == nil || a.Tier != config.TierCritical {
 		t.Fatalf("trusted but injected: %+v", a)
+	}
+	// A look that ran out of time (a busy PC) is only said: the warning
+	// Notepad gets anyway for opening Discord's data (it has no reason to),
+	// not made critical, not kept frozen. (Discord's data, as above: the
+	// password list would be a note, which the look doesn't change either.)
+	e3, f3 := setup("balanced")
+	f3.sigs[np] = f.sigs[np]
+	f3.injectNote[1400] = "ABA ran out of time looking through its memory for code that isn't from a file"
+	e3.HandleAccess(ev(1400, np, discordBait, 1))
+	if a := only(f3); a == nil || a.Tier != config.TierWarn || len(f3.state.Frozen) != 0 || !strings.Contains(strings.Join(a.Verdict.Reasons, "; "), "ran out of time") {
+		t.Fatalf("a slow look: %+v", a)
 	}
 }
 
@@ -1069,11 +1305,11 @@ func TestYourFilesCountAsOneInASweep(t *testing.T) {
 			t.Fatalf("syncing your documents is not a sweep: %+v", a)
 		}
 	}
-	// Your files plus two apps' data is.
+	// Your files plus an app's data is past its one look (round 2,
+	// 2026-12-14: it was your files plus two apps', a sweep).
 	e.HandleAccess(ev(1500, od, discordBait, 1))
-	e.HandleAccess(ev(1500, od, chromeBait, 1))
-	if a := lastAlert(f); a.Tier != config.TierCritical || len(a.Verdict.Swept) != 3 {
-		t.Fatalf("files + 2 apps: %+v", a)
+	if a := lastAlert(f); a.Tier != config.TierCritical || a.Verdict.Budget == nil {
+		t.Fatalf("files + an app: %+v", a)
 	}
 }
 
@@ -1109,13 +1345,20 @@ func TestSweepByProcessThatAlreadyExited(t *testing.T) {
 	find := `C:\Windows\System32\find.exe`
 	f.sigs[find] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Windows"}
 	f.gone[1600] = true
-	for _, b := range []string{desktopBait, discordBait, chromeBait} {
+	// (Your password list, ~/.aws and Chrome: three apps' data, no two of
+	// them unrelated kinds ABA knows, so it's the third that makes it.)
+	for _, b := range []string{desktopBait, awsBait, chromeBait} {
 		x := ev(1600, find, b, 1)
 		x.UserID = "S-1-5-21-1111-2222-3333-1001"
 		e.HandleAccess(x)
 	}
-	if a := lastAlert(f); a == nil || a.Tier != config.TierCritical || len(a.Verdict.Swept) != 3 || !a.Did(config.ActionBlockProgram) {
+	if a := lastAlert(f); a == nil || a.Tier != config.TierCritical || len(a.Verdict.Swept) != 3 {
 		t.Fatalf("exited sweeper: %+v", a)
+	}
+	// (find.exe is Windows' own, every program's: it isn't cut off the
+	// internet for everyone for one process that has exited.)
+	if len(f.blocked) != 0 {
+		t.Fatalf("Windows' own find.exe cut off for everyone: %v", f.blocked)
 	}
 	// The same from a service account is not a sweep.
 	e2, f2 := setup("balanced")
@@ -1165,4 +1408,27 @@ func TestInstantAndEventLogNeverBothFreeze(t *testing.T) {
 	if e2.DecideInstant(200, discordBait) {
 		t.Fatal("instant path froze a process the event-log path already froze")
 	}
+}
+
+// An opener that exited before the instant decision could look at it is
+// said to have (WhyExited: the service reports its open from the record);
+// one that's running but unreadable isn't.
+func TestInstantOpenerExited(t *testing.T) {
+	e, f := setup("balanced")
+	bait := desktopBait
+	f.gone[777] = true
+	if ok, why := e.DecideInstantOpWhy(777, bait, detect.OpRead); ok || why != WhyExited {
+		t.Fatalf("%v %q", ok, why)
+	}
+	if ok, why := e.DecideInstantOpWhy(778, bait, detect.OpRead); ok || why == WhyExited {
+		t.Fatalf("running, unreadable: %v %q", ok, why)
+	}
+}
+
+// letRun is Let it run on pid's lineage today (budget.go): its reads go to
+// the sweep's own rules, which the test is about.
+func letRun(e *Engine, f *fakeOps, pid uint32) {
+	img := f.images[pid]
+	line := e.lineageOf(e.classifier, classify.Verdict{}, pid, f.CreateTime(pid), img, f.sigs[img], "")
+	e.budget.allowEveryForTest(line.key, img, time.Now().Add(-time.Minute))
 }

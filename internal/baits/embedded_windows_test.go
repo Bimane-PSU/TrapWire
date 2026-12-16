@@ -239,9 +239,24 @@ func TestMovedTellsWhichBaitsToReplant(t *testing.T) {
 		t.Errorf("only %d of 7 baits got a new name", moved)
 	}
 	// Baits whose place doesn't depend on the names stay put.
-	for _, id := range []string{"chrome-profile", "vivaldi", "telegram", "aws"} {
+	for _, id := range []string{"telegram", "aws"} {
 		if bs, s := state(id); Moved(bs, s, renamed) {
 			t.Errorf("%s would be replanted for nothing", id)
+		}
+	}
+	// A fake browser or profile moves only for its Discord login's LevelDB
+	// log, named anew for each install too (since the Discord login went
+	// into every fake browser): nothing else in it is replanted.
+	for _, id := range []string{"chrome-profile", "vivaldi"} {
+		s, _ := ByID(id)
+		before, after := s.Files(u), s.Files(renamed)
+		if len(before) != len(after) {
+			t.Fatalf("%s: %d files, then %d", id, len(before), len(after))
+		}
+		for i := range before {
+			if p := before[i].Path; p != after[i].Path && !strings.Contains(strings.ToLower(p), `\leveldb\`) {
+				t.Errorf("%s: %s moved to %s", id, p, after[i].Path)
+			}
 		}
 	}
 }
@@ -298,7 +313,7 @@ func TestGitCredentialsDecoy(t *testing.T) {
 		t.Fatal("offered over the real git store")
 	}
 	b := genGitCredentials(NewGen())
-	if !regexp.MustCompile(`^https://[^:]+:glpat-\w{20}@gitlab\.`).Match(b) {
+	if !regexp.MustCompile(`^https://[^:]+:glpat-\w{20}@git\.[a-z]+-[a-z0-9]{4}\.internal\n`).Match(b) {
 		t.Fatalf("content: %q", b)
 	}
 }

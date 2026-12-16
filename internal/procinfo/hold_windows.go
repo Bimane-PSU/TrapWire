@@ -34,7 +34,16 @@ var (
 	holdMu sync.Mutex
 	holds  = map[string]windows.Handle{} // HoldName -> job handle
 	heldAt = map[string]time.Time{}
+	// early: holds Freeze made at the moment of a catch, before the catch
+	// is on record (see Freeze). DropHolds leaves them alone for a while:
+	// the record catches up seconds later (Hold), or the catch is let go
+	// (Resume), or SettleHold lets go of what nobody took on.
+	early = map[string]bool{}
 )
+
+// earlyFor is how long an early hold that nothing took on (Hold) or let go
+// of (Resume) is kept before DropHolds treats it like any other hold.
+const earlyFor = 10 * time.Minute
 
 const jobObjectFreezeInformation = 18
 
@@ -76,7 +85,20 @@ func Hold(pid uint32, createTime int64) error {
 	holdMu.Lock()
 	defer holdMu.Unlock()
 	if _, ok := holds[name]; ok {
+		// Freeze's hold from the moment of the catch: now it's on record.
+		if early[name] {
+			delete(early, name)
+			heldAt[name] = time.Now()
+		}
 		return nil
+	}
+	return holdLocked(pid, createTime, name)
+}
+
+// holdLocked puts pid in a frozen job of its own (holdMu held).
+func holdLocked(pid uint32, createTime int64, name string) error {
+	if Protected(pid) {
+		return ErrProtected // (a frozen job of ABA's own would stop ABA for good)
 	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if job == 0 {
@@ -117,10 +139,12 @@ func Unhold(pid uint32, createTime int64) {
 	job, ok := holds[name]
 	delete(holds, name)
 	delete(heldAt, name)
+	delete(early, name)
 	holdMu.Unlock()
 	if ok {
 		release(job)
 	}
+	UnmarkCaught(pid) // (its internet back: see netguard.CutCaught)
 }
 
 // Held reports how many processes this process holds.
@@ -140,16 +164,31 @@ func Held() int {
 func DropHolds(madeBefore time.Time, keep func(name string) bool) {
 	holdMu.Lock()
 	var drop []windows.Handle
+	var pids []uint32
 	for name, job := range holds {
+		if early[name] && time.Since(heldAt[name]) < earlyFor && madeBefore.Before(time.Now().Add(time.Minute)) {
+			continue // a catch in progress: on record in a moment (see Freeze)
+		}
 		if heldAt[name].Before(madeBefore) && !keep(name) {
 			drop = append(drop, job)
 			delete(holds, name)
 			delete(heldAt, name)
+			delete(early, name)
+			var pid uint32
+			if _, err := fmt.Sscanf(name, "%d-", &pid); err == nil {
+				pids = append(pids, pid)
+			}
 		}
 	}
 	holdMu.Unlock()
 	for _, job := range drop {
 		release(job)
+	}
+	if madeBefore.After(time.Now().Add(time.Minute)) {
+		return // the service stopping: what it held stays cut off, and is held again at its start (rehold)
+	}
+	for _, pid := range pids {
+		UnmarkCaught(pid) // (let go: its internet back; see netguard.CutCaught)
 	}
 }
 
@@ -207,4 +246,16 @@ func samePath(a, b string) bool {
 		}
 	}
 	return true
+}
+
+// HeldNow reports whether this process holds pid frozen right now.
+func HeldNow(pid uint32) bool {
+	ct, err := CreateTime(pid)
+	if err != nil {
+		return false
+	}
+	holdMu.Lock()
+	defer holdMu.Unlock()
+	_, ok := holds[HoldName(pid, ct)]
+	return ok
 }

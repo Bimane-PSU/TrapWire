@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
 func storeUser(t *testing.T) config.UserInfo {
@@ -138,9 +139,12 @@ func TestSSHPublicKeysAreNotSecrets(t *testing.T) {
 func TestStoreForAndDedupe(t *testing.T) {
 	u := storeUser(t)
 	stores := RealStores(u, nil)
+	// One store per folder and app: two apps can keep their files in one
+	// folder (your home folder: .git-credentials, .npmrc), one app never
+	// has two stores there.
 	seen := map[string]int{}
 	for _, s := range stores {
-		seen[strings.ToLower(s.Root)]++
+		seen[strings.ToLower(s.Root)+" "+strings.ToLower(firstWord(s.Name))]++
 		if len(s.Files) == 0 {
 			t.Errorf("store %s has no files", s.ID)
 		}
@@ -200,5 +204,68 @@ func TestDirsLeaveOutBaitFolders(t *testing.T) {
 	want := []string{ud, filepath.Join(ud, "Default"), filepath.Join(ud, "Default", "Network")}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Errorf("Dirs = %q\nwant %q", got, want)
+	}
+}
+
+// The fake Brave (planted where Brave isn't installed) holds a Default
+// profile of its own; the profile baits that go inside a real Brave share its
+// folder. With the decoy planted, nothing there is "your Brave" (the "I
+// think I got hacked" list named a Brave that wasn't on the computer).
+func TestBrowserInsideAPlantedDecoyIsNotReal(t *testing.T) {
+	u := storeUser(t)
+	decoy, ok := ByID("brave")
+	if !ok || decoy.Root == nil {
+		t.Skip("no Brave decoy on this system")
+	}
+	var ids []string
+	for _, s := range Catalog {
+		if s.Inside != nil && underAny(s.Inside(u), []string{filepath.Clean(decoy.Root(u))}) {
+			ids = append(ids, s.ID)
+		}
+	}
+	if len(ids) == 0 {
+		t.Skip("no profile bait inside the Brave decoy's folder here")
+	}
+	without, with := 0, 0
+	for _, id := range ids {
+		if _, ok := find(RealStores(u, nil), id); ok {
+			without++
+		}
+		if st, ok := find(RealStores(u, map[string]bool{"brave": true}), id); ok {
+			with++
+			t.Errorf("%s: listed as a real browser (%s) inside the planted decoy", id, st.Root)
+		}
+	}
+	if without == 0 {
+		t.Errorf("no real Brave store without the decoy planted (%v)", ids)
+	}
+	// Another browser's store is untouched by Brave's decoy.
+	if _, ok := find(RealStores(u, map[string]bool{"brave": true}), "chrome-profile"); !ok {
+		t.Error("Chrome's store went missing")
+	}
+}
+
+// A browser that isn't installed gets a decoy in its folder; the fake profile
+// that would go inside the real browser must not make that decoy count as the
+// person's real browser (mac-night 2026-12-10: the recovery list named Brave,
+// Vivaldi and "MetaMask (Vivaldi)" on a Mac with neither).
+func TestInsideStoreInAPlantedDecoyIsNotReal(t *testing.T) {
+	u := storeUser(t)
+	for _, pair := range [][2]string{{"brave", "brave-profile"}, {"vivaldi", "vivaldi-profile"}} {
+		decoy, okD := ByID(pair[0])
+		inside, okI := ByID(pair[1])
+		if !okD || !okI || decoy.Root == nil || inside.Inside == nil {
+			continue // not on this system
+		}
+		root, in := decoy.Root(u), inside.Inside(u)
+		if !paths.Same(in, root) && !paths.Under(in, root) {
+			continue // the decoy doesn't sit where the real browser would
+		}
+		if _, ok := find(RealStores(u, nil), pair[1]); !ok {
+			t.Errorf("%s: real browser not listed when no decoy is planted", pair[1])
+		}
+		if st, ok := find(RealStores(u, map[string]bool{pair[0]: true}), pair[1]); ok {
+			t.Errorf("%s: listed as your real browser while the %s decoy is planted (root %s)", pair[1], pair[0], st.Root)
+		}
 	}
 }

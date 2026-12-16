@@ -1,31 +1,17 @@
 package procinfo
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-)
 
-// Snapshot lists all processes.
-func Snapshot() (map[uint32]Entry, error) {
-	h, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer windows.CloseHandle(h)
-	out := map[uint32]Entry{}
-	var pe windows.ProcessEntry32
-	pe.Size = uint32(unsafe.Sizeof(pe))
-	for err = windows.Process32First(h, &pe); err == nil; err = windows.Process32Next(h, &pe) {
-		e := Entry{PID: pe.ProcessID, PPID: pe.ParentProcessID, Exe: windows.UTF16ToString(pe.ExeFile[:])}
-		e.CreateTime, _ = CreateTime(pe.ProcessID)
-		out[pe.ProcessID] = e
-	}
-	return out, nil
-}
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+)
 
 func open(pid uint32, access uint32) (windows.Handle, error) {
 	return windows.OpenProcess(access, false, pid)
@@ -57,7 +43,9 @@ func ImagePath(pid uint32) (string, error) {
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
 		return "", err
 	}
-	return windows.UTF16ToString(buf[:n]), nil
+	// (started by an 8.3 short name, C:\Users\bob\DOWNLO~1\x.exe, it's named so here:
+	// the long name, as every folder ABA compares it with is kept)
+	return paths.LongName(windows.UTF16ToString(buf[:n])), nil
 }
 
 // CommandLine returns the process command line (Windows 8.1+).
@@ -111,11 +99,41 @@ func ntCall(p *windows.LazyProc, pid uint32) error {
 	return nil
 }
 
-func Suspend(pid uint32) error { return ntCall(procNtSuspendProc, pid) }
-func Resume(pid uint32) error  { return ntCall(procNtResumeProc, pid) }
+// Suspend freezes a process, never one of Windows' own (see WindowsCore).
+func Suspend(pid uint32) error {
+	if WindowsCore(pid) {
+		return ErrCritical
+	}
+	if Protected(pid) {
+		return ErrProtected
+	}
+	return ntCall(procNtSuspendProc, pid)
+}
 
-// Kill terminates a process.
+// Resume lets a frozen process run again: Freeze's hold on it (if this
+// process has one) first, then the plain suspension.
+func Resume(pid uint32) error {
+	unfreeze(pid)
+	return ntCall(procNtResumeProc, pid)
+}
+
+// freezeOne is how a catch freezes one process (SuspendTree and the like).
+func freezeOne(pid uint32) error {
+	err := Freeze(pid)
+	if errors.Is(err, ErrPartialFreeze) {
+		return nil // frozen as far as Windows lets it: RanAfterFreeze tells the rest
+	}
+	return err
+}
+
+// Kill terminates a process, never one of Windows' own (see WindowsCore).
 func Kill(pid uint32) error {
+	if WindowsCore(pid) {
+		return ErrCritical
+	}
+	if testsKeepOff(pid) {
+		return ErrProtected
+	}
 	h, err := open(pid, windows.PROCESS_TERMINATE)
 	if err != nil {
 		return err
@@ -194,3 +212,22 @@ func IntegrityLevel(pid uint32) (uint32, error) {
 // WorkingDir is the folder a process runs in, where the system shows it
 // ("" here: Windows keeps it inside the process).
 func WorkingDir(pid uint32) string { return "" }
+
+// Siblings lists the running processes that pid's parent started within
+// `within` of it, when that parent has exited (see siblingsIn), with their
+// images.
+func Siblings(pid uint32, within time.Duration) []Ancestor {
+	snap, err := Snapshot()
+	if err != nil {
+		return nil
+	}
+	var out []Ancestor
+	for _, s := range siblingsIn(snap, pid, int64(within/100)) { // FILETIME: 100 ns units
+		img, err := ImagePath(s)
+		if err != nil {
+			continue
+		}
+		out = append(out, Ancestor{PID: s, Image: img, CreateTime: snap[s].CreateTime})
+	}
+	return out
+}

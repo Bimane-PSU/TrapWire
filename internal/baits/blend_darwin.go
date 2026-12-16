@@ -51,6 +51,12 @@ func setTimes(path string, created, accessed, written time.Time) {
 		set(accessed, created)
 	}
 	set(accessed, written)
+	// Finder's Date Added: when it came to be, like the rest (round 4).
+	added := created
+	if added.IsZero() || added.After(written) {
+		added = written
+	}
+	setAdded(path, added)
 }
 
 // getTimes reads when a file or folder was created and last changed.
@@ -126,6 +132,11 @@ func asOwner(path string, fn func()) error {
 		fn()
 		return nil
 	}
+	return asIDs(uid, gid, path, fn)
+}
+
+// asIDs runs fn with the file rights of user uid and group gid (see asOwner).
+func asIDs(uid, gid uint32, path string, fn func()) error {
 	// On a goroutine of its own, locked to its thread: if the thread can't be
 	// given back root's rights afterwards, the goroutine ends still locked and
 	// Go throws the thread away instead of running anything else on it.
@@ -157,3 +168,8 @@ func asOwner(path string, fn func()) error {
 	}()
 	return <-errc
 }
+
+// AsIDs runs fn with the file rights of user uid and group gid instead of
+// root's, on one thread only (see asOwner); what names the place, for errors.
+// Other packages use it to write into folders that belong to someone.
+func AsIDs(uid, gid uint32, what string, fn func()) error { return asIDs(uid, gid, what, fn) }

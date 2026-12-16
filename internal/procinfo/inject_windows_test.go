@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -59,6 +60,56 @@ func TestInjectedCodeFindsPrivateExecutableMemory(t *testing.T) {
 	}
 	t.Log(d)
 }
+
+// Process hollowing, the way the SilentCryptoPoolClient test sample did it to
+// conhost.exe: a Windows program started suspended whose PEB says its
+// program is somewhere in private memory. Even a small one (its watchdog)
+// and even with no executable memory big enough to count otherwise.
+func TestInjectedCodeFindsAHollowedProcess(t *testing.T) {
+	// Writing into another program's memory is an attack technique: not on
+	// GitHub's machines (docs/ci.md), only on the owner's own.
+	if os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Skip("hollows out a process: runs on the owner's own machines only (docs/local-tests.md)")
+	}
+	cmd := exec.Command(`C:\Windows\System32\PING.EXE`, "-n", "30", "127.0.0.1")
+	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	defer cmd.Process.Kill()
+	pid := uint32(cmd.Process.Pid)
+	if d, found := InjectedCode(pid); found {
+		t.Fatalf("a plain suspended ping.exe flagged: %s", d)
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_ALL_ACCESS, false, pid)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer windows.CloseHandle(h)
+	// 16 KB of private memory holding "a program", made the process's image.
+	mem, _, e := procVirtualAllocEx.Call(uintptr(h), 0, 16<<10, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
+	if mem == 0 {
+		t.Fatal(e)
+	}
+	mz := []byte("MZ")
+	if err := windows.WriteProcessMemory(h, mem, &mz[0], 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	var pbi windows.PROCESS_BASIC_INFORMATION
+	if err := windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation, unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.WriteProcessMemory(h, uintptr(unsafe.Pointer(pbi.PebBaseAddress))+pebImageBase, (*byte)(unsafe.Pointer(&mem)), unsafe.Sizeof(mem), nil); err != nil {
+		t.Fatal(err)
+	}
+	d, found := InjectedCode(pid)
+	if !found || !strings.Contains(d, "hollowed out") {
+		t.Fatalf("hollowed ping.exe not found: %q", d)
+	}
+	t.Log(d)
+}
+
+var procVirtualAllocEx = windows.NewLazySystemDLL("kernel32.dll").NewProc("VirtualAllocEx")
 
 func TestInjectedCodeIgnoresSmallHooks(t *testing.T) {
 	pid := uint32(os.Getpid())
@@ -126,5 +177,41 @@ func TestSideLoadedFindsTheDLLNextToTheProgram(t *testing.T) {
 		if dll, found := SideLoaded(uint32(plain.Process.Pid), sys+"PING.EXE", func(p string) bool { return provenance.Verify(p).Valid }); found {
 			t.Fatalf("the real ping.exe in System32 was reported as sideloaded: %s", dll)
 		}
+	}
+}
+
+// A process mapped in countless pieces can't make the walk through its
+// memory run on before the alert: it stops, and says so.
+func TestInjectedCodeWalkIsBounded(t *testing.T) {
+	var bases []uintptr
+	for i := 0; i < 200000; i++ {
+		b, err := windows.VirtualAlloc(0, 64<<10, windows.MEM_RESERVE, windows.PAGE_NOACCESS)
+		if err != nil {
+			break
+		}
+		bases = append(bases, b)
+	}
+	defer func() {
+		for _, b := range bases {
+			windows.VirtualFree(b, 0, windows.MEM_RELEASE)
+		}
+	}()
+	old := injectWalkFor
+	injectWalkFor = 10 * time.Millisecond
+	defer func() { injectWalkFor = old }()
+	start := time.Now()
+	detail, found := InjectedCode(uint32(os.Getpid()))
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("the walk took %v", d)
+	}
+	// (Running out of time is a note, not evidence (a busy PC), unless the
+	// walk was past injectManyRegions pieces by then.)
+	if found && !strings.Contains(detail, "so many pieces") {
+		t.Fatalf("found %q", detail)
+	}
+	if detail == "" {
+		t.Log("(the walk finished within the bound: the flood was quick to walk)")
+	} else if !strings.Contains(detail, "ran out of time") {
+		t.Fatalf("detail %q", detail)
 	}
 }

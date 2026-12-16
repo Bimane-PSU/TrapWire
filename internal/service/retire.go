@@ -11,7 +11,7 @@ import (
 // specOf is the spec of bait id under cfg (which may be nil).
 func specOf(cfg *config.Config, id string) (baits.Spec, bool) {
 	if cfg == nil {
-		return baits.ByID(id)
+		return baits.ByStateID(id)
 	}
 	return baits.SpecByID(cfg, id)
 }

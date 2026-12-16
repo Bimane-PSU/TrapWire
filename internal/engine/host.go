@@ -38,6 +38,7 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/detect"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
+	"github.com/vulnix0x4/a-better-antivirus/internal/provenance"
 )
 
 // adoptWait is how long ABA gives a browser that went through a fake profile
@@ -92,6 +93,9 @@ type hostPlan struct {
 	stop bool
 	// freezeStarter: what started it is frozen with it.
 	freezeStarter bool
+	// driven: started with switches that let another program drive it
+	// (procinfo.Driving).
+	driven bool
 }
 
 // hostFacts returns procinfo.Browser's facts about pid, gathered once per
@@ -121,8 +125,13 @@ func (e *Engine) hostFacts(pid uint32, image string) (*procinfo.BrowserInstance,
 }
 
 // judgeStarter says what kind of program started the browser (see
-// starterKind), and its own verdict in words.
-func (e *Engine) judgeStarter(cls *classify.Classifier, inst *procinfo.BrowserInstance) (starterKind, string) {
+// starterKind), and its own verdict in words. driven: the browser was
+// started to be driven (procinfo.Driving): then a starter that is out of
+// your sight (Task Scheduler, WMI: outside your session) or your file
+// manager (a shortcut opened through Explorer) vouches for nothing: whoever
+// made the task or the shortcut chose those switches. Being elevated, or a
+// copy of ABA's program, never makes a starter trusted (round 3, V04).
+func (e *Engine) judgeStarter(cls *classify.Classifier, inst *procinfo.BrowserInstance, driven bool) (starterKind, string) {
 	pid, img := inst.Starter, inst.StarterImage
 	if inst.StarterGone || pid == 0 {
 		return starterGone, ""
@@ -130,10 +139,19 @@ func (e *Engine) judgeStarter(cls *classify.Classifier, inst *procinfo.BrowserIn
 	if ct := e.Ops.CreateTime(pid); ct == 0 || (inst.StarterCreate != 0 && ct != inst.StarterCreate) {
 		return starterGone, "" // exited since, or its PID was reused
 	}
-	if !strings.ContainsAny(img, `\/`) || !e.touchable(pid, img) || !e.Ops.UserSession(pid) || e.Ops.Elevated(pid) || e.Ops.IsSelf(img) {
+	if e.ownPID(pid) {
+		return starterTrusted, "" // (ABA's service, or what it started: own.go)
+	}
+	if driven && (!e.Ops.UserSession(pid) || cls.FileManager(img) || !strings.ContainsAny(img, `\/`)) {
+		return starterWarn, procinfo.BaseName(img) + " started it with switches that let another program drive it, for a scheduled task, a remote command or a shortcut: nobody vouches for whoever chose them"
+	}
+	// (An elevated starter of a browser you can see and use is the
+	// launcher of yours: an elevated stealer counts the browser as yours,
+	// TestInjectorThatStartedTheBrowserNeverFreezesIt. Driven, it's judged.)
+	if !strings.ContainsAny(img, `\/`) || !e.touchable(pid, img) || !e.Ops.UserSession(pid) || (!driven && e.Ops.Elevated(pid)) {
 		return starterTrusted, ""
 	}
-	v := cls.Final(img, pid, classify.Bait{}, e.Ops.Verify(img))
+	v := cls.Final(img, pid, classify.Bait{}, e.verifyRunning(pid, img))
 	why := ""
 	if len(v.Reasons) > 0 {
 		why = v.Reasons[0]
@@ -159,8 +177,16 @@ func (e *Engine) hostPlanFor(cls *classify.Classifier, pid uint32, image string,
 		return hostPlan{gone: true}
 	}
 	p := hostPlan{inst: inst, visible: visNotChecked}
-	p.starter, p.starterWhy = e.judgeStarter(cls, inst)
-	quick := inst.CreatedSuspended || len(inst.Hidden) > 0 || p.starter == starterUntrusted
+	// Started to be driven (its own command line: headless, remote
+	// debugging, automation, an add-on put in from outside; or Firefox's
+	// Marionette set in its environment) by something nobody vouches for:
+	// that starter's tool, whatever its windows look like or how long it has
+	// run (both of which the starter arranges). Round 2, 2026-12-14 (V04).
+	for _, f := range inst.Flags {
+		p.driven = p.driven || procinfo.Driving(f)
+	}
+	p.starter, p.starterWhy = e.judgeStarter(cls, inst, p.driven)
+	quick := inst.CreatedSuspended || len(inst.Hidden) > 0 || p.starter == starterUntrusted || (p.driven && p.starter != starterTrusted)
 	if !quick && checkWindows {
 		p.visible = visUnknown
 		if vis, known := e.Ops.VisibleWindow(inst.PIDs); known {
@@ -177,7 +203,7 @@ func (e *Engine) hostPlanFor(cls *classify.Classifier, pid uint32, image string,
 	p.stop = quick || p.visible == visNo || flagged
 	// Whatever created a browser suspended that then went through a fake
 	// profile is the injector, even a signed runtime (python.exe).
-	p.freezeStarter = p.stop && (p.starter == starterUntrusted || (inst.CreatedSuspended && p.starter == starterWarn))
+	p.freezeStarter = p.stop && (p.starter == starterUntrusted || ((inst.CreatedSuspended || p.driven) && p.starter == starterWarn))
 	return p
 }
 
@@ -199,6 +225,8 @@ func (p hostPlan) stopVerdict(v classify.Verdict) classify.Verdict {
 		how += " suspended"
 	case len(inst.Hidden) > 0:
 		how += " hidden"
+	case p.driven:
+		how += " to be driven by another program"
 	}
 	how += " by " + p.starterName()
 	if inst.CreatedSuspended {
@@ -208,8 +236,12 @@ func (p hostPlan) stopVerdict(v classify.Verdict) classify.Verdict {
 	if p.visible == visNo {
 		parts = append(parts, "has no window on your screen")
 	}
-	why := fmt.Sprintf("%s %s, then went through a fake profile only a stealer would open: that's a stealer running its own code inside a genuine %s, to get at the passwords and cookies it protects",
-		name, strings.Join(parts, " and "), name)
+	what := "a stealer running its own code inside"
+	if p.driven && !inst.CreatedSuspended && len(inst.Hidden) == 0 {
+		what = "a stealer driving"
+	}
+	why := fmt.Sprintf("%s %s, then went through a fake profile only a stealer would open: that's %s a genuine %s, to get at the passwords and cookies it protects",
+		name, strings.Join(parts, " and "), what, name)
 	reasons := []string{why}
 	if inst.CreatedSuspended {
 		reasons = append(reasons, "created suspended: its first thread never ran, so it never got to be a browser; code was put into it instead")
@@ -217,7 +249,7 @@ func (p hostPlan) stopVerdict(v classify.Verdict) classify.Verdict {
 	for _, h := range inst.Hidden {
 		reasons = append(reasons, "started hidden: "+h)
 	}
-	if len(inst.Flags) > 0 && p.visible != visYes {
+	if len(inst.Flags) > 0 && (p.visible != visYes || p.driven) {
 		reasons = append(reasons, "started with "+strings.Join(inst.Flags, ", "))
 	}
 	if p.starter != starterGone && p.inst.StarterImage != "" {
@@ -295,7 +327,7 @@ func (e *Engine) starterFreezable(cls *classify.Classifier, p hostPlan, pid uint
 	if !p.freezeStarter || p.inst == nil || pid != p.inst.Starter || image == "" {
 		return false
 	}
-	if !e.touchable(pid, image) || !e.Ops.UserSession(pid) || e.Ops.Elevated(pid) || e.Ops.IsSelf(image) {
+	if !e.touchable(pid, image) || !e.Ops.UserSession(pid) || e.Ops.Elevated(pid) || e.ownPID(pid) {
 		return false
 	}
 	return p.starter == starterUntrusted || p.starter == starterWarn
@@ -342,20 +374,51 @@ func (e *Engine) undone(a *alerts.Alert) bool {
 			still = still || f.AlertID == a.ID
 		}
 		for _, b := range st.Blocked {
-			still = still || b.AlertID == a.ID
+			still = still || b.AlertID == a.ID || blockedFor(a, b.Path)
 		}
-		still = still || (st.Isolation != nil && st.Isolation.AlertID == a.ID)
+		still = still || (st.Isolation != nil && (st.Isolation.AlertID == a.ID || a.Did(config.ActionIsolate)))
 		return errReadOnly
 	})
 	return !still
 }
 
+// blockedFor reports whether alert a blocked program path: a block that was
+// already on record (an earlier alert about the same program put it there)
+// is kept under that alert's name, and is still this one's response. (A
+// Homebrew borg's Python, caught again after a change: each of its later
+// bait reads was an alert of its own.)
+func blockedFor(a *alerts.Alert, path string) bool {
+	for _, r := range a.Actions {
+		if r.Action == config.ActionBlockProgram && r.OK && paths.Same(r.Detail, path) {
+			return true
+		}
+	}
+	return false
+}
+
 // oldNews reports whether an access made at time t was made before alert a
-// was: word of it came late (the Security log can deliver seconds after the
-// fact), so it's part of what a is about, however a has been answered since.
-// Only what a program does after you undid ABA's response is a new case.
+// was, or before ABA's response to it took hold: word of it came late (the
+// Security log can deliver seconds after the fact), so it's part of what a is
+// about, however a has been answered since. Only what a program does after
+// you undid ABA's response is a new case. (An instant catch is timed by the
+// open, and its opener is let go a moment before it's frozen: what it read
+// in that moment is this case too. Test run 3 saw it as a second alert.)
 func oldNews(t time.Time, a *alerts.Alert) bool {
-	return !t.IsZero() && t.Before(a.Time)
+	if t.IsZero() {
+		return false
+	}
+	if t.Before(a.Time) {
+		return true
+	}
+	for _, r := range a.Actions {
+		switch r.Action {
+		case config.ActionFreeze, config.ActionBlockProgram, config.ActionIsolate, config.ActionDisableAdapters:
+			if r.OK && t.Before(r.Time) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // joinHost adds hit to the alert already made about the browser instance,
@@ -406,12 +469,12 @@ func (e *Engine) closeIncident(a *alerts.Alert) {
 // a copy to save. Called with e.mu held.
 func (e *Engine) addHit(a *alerts.Alert, hit alerts.BaitHit) (*alerts.Alert, bool) {
 	for _, h := range a.Baits {
-		if strings.EqualFold(h.Path, hit.Path) && h.Access == hit.Access {
+		if h.AccountID == hit.AccountID && strings.EqualFold(h.Path, hit.Path) && h.Access == hit.Access {
 			return nil, false
 		}
 	}
 	a.Baits = append(a.Baits, hit)
-	cp := *a // the autopsy may be filling the alert in meanwhile (see autopsy)
+	cp := *a // the background check may be filling the alert in meanwhile (see collectDetails)
 	cp.Baits = append([]alerts.BaitHit(nil), a.Baits...)
 	return &cp, true
 }
@@ -456,11 +519,12 @@ func (e *Engine) stillUnadopted(baitID string, destructive bool) bool {
 // takenOver: the real browser has made the fake profile's folder a profile
 // of its own, listed or (so far) only on disk.
 func (e *Engine) takenOver(baitID string) bool {
-	s, ok := baits.ByID(baitID)
+	s, ok := baits.ByStateID(baitID)
 	e.mu.Lock()
 	cfg := e.cfg
 	e.mu.Unlock()
-	return ok && cfg != nil && s.Inside != nil && (e.adopted(s, cfg.User) || baits.TakenOver(s, cfg.User))
+	u := e.baitUser(baitID)
+	return ok && cfg != nil && s.Inside != nil && (e.adopted(s, u) || baits.TakenOver(s, u))
 }
 
 // hostRead reports, before the reader is classified, whether oa is the
@@ -484,13 +548,13 @@ func (e *Engine) hostRead(oa *detect.Access, baitID string) bool {
 	if cls == nil || !ref.Unadopted || ref.OwnerSigner == "" || !cls.OwnerCandidate(image, ref) {
 		return false
 	}
-	sig := e.Ops.Verify(image)
-	return sig.Valid && strings.Contains(strings.ToLower(sig.Signer), strings.ToLower(ref.OwnerSigner))
+	sig := e.verifyRunning(oa.PID, image)
+	return sig.Valid && provenance.SignedBy(sig.Signer, ref.OwnerSigner)
 }
 
 // embedded: the bait is a fake profile inside a real browser.
 func embedded(baitID string) bool {
-	s, ok := baits.ByID(baitID)
+	s, ok := baits.ByStateID(baitID)
 	return ok && s.Inside != nil
 }
 
@@ -504,7 +568,7 @@ func (e *Engine) tookVerdict(image, baitID string) classify.Verdict {
 	cfg := e.cfg
 	e.mu.Unlock()
 	if cfg != nil {
-		folder = baits.ProfileFolder(cfg.User, baitID)
+		folder = baits.ProfileFolder(e.baitUser(baitID), config.CatalogBaitID(baitID))
 	}
 	why := fmt.Sprintf("%s used the name of ABA's fake profile (%s) for a profile you added, and made that folder a real profile of its own. ABA puts a new fake profile next to your real ones, under another name: nothing for you to do. (If you didn't just add a profile in %s, something else made it take that folder.)",
 		name, folder, name)
@@ -558,7 +622,7 @@ func (e *Engine) HostSuspect(path string, pids []uint32) uint32 {
 	if !ok || cls == nil {
 		return 0
 	}
-	if s, ok := baits.ByID(baitID); !ok || s.Inside == nil {
+	if s, ok := baits.ByStateID(baitID); !ok || s.Inside == nil {
 		return 0
 	}
 	ref := e.baitRef(baitID)
@@ -588,7 +652,7 @@ func (e *Engine) HostSuspect(path string, pids []uint32) uint32 {
 
 // ownApps says which of pids are a genuine browser (its own program, in its
 // own folder, signed by its maker), and whose data that is (pid -> the store
-// ID, which is the bait's): see autopsy.Case.Own. Not for a browser a
+// ID, which is the bait's): see caught.Case.Own. Not for a browser a
 // stealer started: what that copy opened, it opened for the stealer.
 func (e *Engine) ownApps(cls *classify.Classifier, pids []uint32) map[uint32]string {
 	out := map[uint32]string{}
@@ -607,7 +671,7 @@ func (e *Engine) ownApps(cls *classify.Classifier, pids []uint32) map[uint32]str
 			if _, done := out[p]; done || ref.OwnerSigner == "" || !cls.OwnerCandidate(img, ref) {
 				continue
 			}
-			if sig := e.Ops.Verify(img); sig.Valid && strings.Contains(strings.ToLower(sig.Signer), strings.ToLower(ref.OwnerSigner)) {
+			if sig := e.verifyRunning(p, img); sig.Valid && provenance.SignedBy(sig.Signer, ref.OwnerSigner) {
 				out[p] = s.ID
 			}
 		}
@@ -621,4 +685,194 @@ func (e *Engine) ownApps(cls *classify.Classifier, pids []uint32) map[uint32]str
 // sameImage reports whether a and b are the same program file.
 func sameImage(a, b string) bool {
 	return a != "" && b != "" && (paths.Same(a, b) || strings.EqualFold(filepath.Clean(a), filepath.Clean(b)))
+}
+
+// An injector is a program outside the browser you're using that holds a
+// handle able to put code into it (see Ops.HandleHolders), judged as if it
+// had read the bait itself.
+type injector struct {
+	pid   uint32
+	ct    int64 // its creation time when it was found (a PID reused since isn't it)
+	image string
+	why   string // its own verdict, in words
+	stop  bool   // ABA would stop it for reading a bait: it's frozen with the alert
+	// copy: it runs the browser's own program but isn't part of the browser
+	// you're using (a second copy a stealer started and runs its code in);
+	// its instance, and what started that, are its own facts.
+	copy *hostPlan
+}
+
+// inInstance reports whether pid is one of the browser instance p's own
+// processes: it runs the browser's program, and so does every process
+// between it and the instance's main process (the renderers, the GPU and
+// network processes, the crash handler). What the browser starts that isn't
+// the browser (a download you opened from it, a native-messaging host) is
+// judged like any other program: a stealer opened from the download bar has
+// the browser as its parent. Judged now, by the processes' programs, parents
+// and creation times, not by the list gathered with the browser's facts (a
+// PID in it may have been reused since). Parent links can be forged (a
+// program can name the browser as its parent): a copy of the browser's
+// program that does is taken for one of its own (docs/browser-hijack.md).
+// (The main process doesn't hold a handle to all of its own processes, e.g.
+// the crash handler, so that can't tell them apart.)
+func (e *Engine) inInstance(p hostPlan, pid uint32) bool {
+	if p.inst == nil {
+		return false
+	}
+	if pid == p.inst.Main {
+		return e.Ops.CreateTime(pid) == p.inst.MainCreate || p.inst.MainCreate == 0
+	}
+	if img, err := e.Ops.ImagePath(pid); err != nil || !sameImage(img, p.inst.Image) {
+		return false
+	}
+	for _, a := range e.Ops.Ancestors(pid) {
+		if a.PID == p.inst.Main {
+			return a.CreateTime == p.inst.MainCreate || p.inst.MainCreate == 0
+		}
+		if !sameImage(a.Image, p.inst.Image) {
+			return false // started by something that isn't the browser
+		}
+	}
+	return false // the chain doesn't reach the main process
+}
+
+// injectors finds who has their hands in the browser you're using, once it
+// went through a fake profile: the processes outside it that hold a handle
+// able to write into the memory of the process that opened the profile (or
+// of the browser's main process), map into it, or start a thread in it.
+// Code put into a browser hands what it reads back to the program that put
+// it there, which waits for it, handle in hand, and sends it on itself:
+// cutting the browser's internet doesn't stop that program.
+//
+// Left out: the browser instance's own processes (by who started them, not
+// by their program), ABA, and what ABA never touches (Windows' core
+// processes). Everything else is judged as if it had read the bait: one ABA
+// would stop is the program that put the code there, elevated or not, in a
+// person's session or not (a stealer that made itself a scheduled task runs
+// as SYSTEM); a signed one is named, as usually normal; Windows' own
+// programs outside a person's session (services, which hold such handles to
+// every process) aren't mentioned. A second copy of the genuine browser
+// that isn't part of the instance is always one: nothing makes the browser
+// open another copy of itself with such rights; a stealer runs its code in
+// one, started by itself. Best effort: a program that has already closed
+// its handle, or only holds one of the browser's threads, isn't found.
+func (e *Engine) injectors(cls *classify.Classifier, p hostPlan, opener uint32) []injector {
+	targets := []uint32{opener}
+	if p.inst != nil && p.inst.Main != opener {
+		targets = append(targets, p.inst.Main)
+	}
+	seen := map[uint32]bool{}
+	var out []injector
+	for _, h := range e.Ops.HandleHolders(targets) {
+		if seen[h.PID] || hasPID(targets, h.PID) {
+			continue
+		}
+		seen[h.PID] = true
+		ct := e.Ops.CreateTime(h.PID)
+		img, err := e.Ops.ImagePath(h.PID)
+		if ct == 0 || err != nil || !strings.ContainsAny(img, `\/`) {
+			continue // gone
+		}
+		if e.inInstance(p, h.PID) {
+			continue // the browser itself
+		}
+		if !e.touchable(h.PID, img) || e.ownPID(h.PID) {
+			continue
+		}
+		if p.inst != nil && sameImage(img, p.inst.Image) {
+			out = append(out, e.browserCopy(cls, h.PID, ct, img))
+			continue
+		}
+		session := e.Ops.UserSession(h.PID)
+		sig := e.verifyLive(h.PID, ct, img) // (bounded, no link followed: the service's safefile look)
+		v := cls.Final(img, h.PID, classify.Bait{}, sig)
+		stop := v.Tier == config.TierCritical && !v.Ignored
+		if !stop && (v.Ignored || v.Tier == config.TierInfo || cls.SystemBinary(img) || (!session && sig.Valid)) {
+			continue
+		}
+		why := ""
+		if len(v.Reasons) > 0 {
+			why = v.Reasons[0]
+		}
+		if !stop && sig.Valid {
+			why = "signed by " + sig.Signer
+		}
+		if stop && sig.NotItsDoing() && !cls.UserWritable(img) {
+			// Its signature couldn't be checked in time, for a reason that
+			// says nothing about it (a slow or busy disk), and only
+			// administrators write where it is: not escalated (#84's rule for
+			// a reader's kin), so named, not frozen. A file the program kept
+			// from being checked, or an unsigned one in your folders, is
+			// still held against it.
+			stop = false
+			why += "; its signature couldn't be checked in time: named, not frozen"
+		}
+		if !session {
+			why += "; it runs outside your session (a service or scheduled task)"
+			if stop && sig.Valid && cls.SystemBinary(img) {
+				// Windows' own tool (PowerShell…) run by the PC's management
+				// (Intune, SCCM, an RMM agent) holds such handles too: named,
+				// not frozen.
+				stop = false
+				why += ", which is how a PC's management software runs it too: named, not frozen"
+			}
+		}
+		out = append(out, injector{pid: h.PID, ct: ct, image: img, why: why, stop: stop})
+	}
+	return out
+}
+
+// browserCopy judges a process running the browser's own program that isn't
+// part of the browser you're using: a copy a stealer started and runs its
+// code in.
+func (e *Engine) browserCopy(cls *classify.Classifier, pid uint32, ct int64, img string) injector {
+	cp := e.hostPlanFor(cls, pid, img, false)
+	why := "a second copy of " + alerts.BrowserName(img) + ", not part of the one you're using"
+	if cp.inst != nil {
+		how := "started by " + cp.starterName()
+		switch {
+		case cp.inst.CreatedSuspended:
+			how = "started suspended by " + cp.starterName()
+		case len(cp.inst.Hidden) > 0:
+			how = "started hidden by " + cp.starterName()
+		}
+		why += ", " + how
+	}
+	return injector{pid: pid, ct: ct, image: img, why: why, stop: true, copy: &cp}
+}
+
+// spareForInjector says which processes freezing an injector's tree must
+// leave alone: the browser you're using (any process of its instance: a
+// launcher that started the browser holds a handle to it, and the browser
+// is in its tree), what ABA never touches, and what is already frozen. A
+// second copy of the browser's program outside the instance isn't spared.
+func (e *Engine) spareForInjector(p hostPlan, opener uint32, frozen *[]uint32) func(pid uint32, image string) bool {
+	return func(pid uint32, image string) bool {
+		if pid == opener || hasPID(*frozen, pid) || image == "" || !e.touchable(pid, image) || e.ownPID(pid) {
+			return true
+		}
+		return e.inInstance(p, pid)
+	}
+}
+
+// starterWords names what started a browser for the person: the script it
+// ran when it's one in Downloads, the Desktop or Temp ("open-browser.bat in
+// your Downloads folder"), else the program and its folder; with the file's
+// name and where it is, for the app ("downloads", "desktop", "temp" or the
+// folder's path).
+func (e *Engine) starterWords(p *hostPlan) (words, name, where string) {
+	if p.inst == nil || p.starter == starterGone {
+		return "a program that has since exited", "", ""
+	}
+	// (A script only when the starter runs scripts: any program's command
+	// line can name a file in Downloads.)
+	if script, zone := classify.DroppedScript(e.Ops.CommandLine(p.inst.Starter)); script != "" && classify.ScriptHost(p.inst.StarterImage) {
+		code := map[string]string{"Downloads folder": "downloads", "Desktop": "desktop", "Temp folder": "temp"}[zone]
+		if code == "" {
+			code = filepath.Dir(script)
+		}
+		return filepath.Base(script) + " in your " + zone, filepath.Base(script), code
+	}
+	dir := filepath.Dir(p.inst.StarterImage)
+	return filepath.Base(p.inst.StarterImage) + " (in " + dir + ")", filepath.Base(p.inst.StarterImage), dir
 }

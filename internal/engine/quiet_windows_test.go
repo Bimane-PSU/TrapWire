@@ -21,21 +21,14 @@ func TestLegitimateReadIsNotedQuietly(t *testing.T) {
 	if a == nil || a.Tier != config.TierInfo || a.Status != alerts.StatusNoted || len(a.Actions) != 0 {
 		t.Fatalf("alert: %+v", a)
 	}
-	if len(f.desktop) != 0 || len(f.phone) != 0 {
-		t.Fatalf("popups %v, phone %v", f.desktop, f.phone)
+	if len(f.desktop) != 0 {
+		t.Fatalf("popups %v", f.desktop)
 	}
 	// Later, as a new process (Edge started again), the same: still quiet.
 	f.images[3100] = edgeExe
 	e.HandleAccess(ev(3100, edgeExe, desktopBait, 1))
-	if len(f.saved) != 2 || len(f.desktop) != 0 || len(f.phone) != 0 {
-		t.Fatalf("again: alerts %d, popups %v, phone %v", len(f.saved), f.desktop, f.phone)
-	}
-	// Someone who asked for every alert on their phone still gets it there.
-	e.cfg.PhoneMinTier = config.TierInfo
-	f.images[3200] = edgeExe
-	e.HandleAccess(ev(3200, edgeExe, desktopBait, 1))
-	if len(f.desktop) != 0 || len(f.phone) != 1 {
-		t.Fatalf("\"Everything\" on the phone: popups %v, phone %v", f.desktop, f.phone)
+	if len(f.saved) != 2 || len(f.desktop) != 0 {
+		t.Fatalf("again: alerts %d, popups %v", len(f.saved), f.desktop)
 	}
 }
 
@@ -73,19 +66,20 @@ func TestQuietReadThatTurnsDestructiveIsTold(t *testing.T) {
 // Everything else is told as before: suspicious, critical, a decoy being
 // retired, a test.
 func TestOnlyLegitimateReadsAreQuiet(t *testing.T) {
-	// Suspicious: a signed app in your own folders.
+	// Suspicious: a signed app in your own folders (of no kind ABA knows:
+	// VS Code and your password list would be a text editor's note).
 	e, f := setup("balanced")
-	code := `C:\Users\bob\AppData\Local\Programs\Microsoft VS Code\Code.exe`
-	f.sigs[code] = provenance.Result{Signed: true, Valid: true, Signer: "Microsoft Corporation"}
+	code := `C:\Users\bob\AppData\Local\Programs\SyncTool\sync.exe`
+	f.sigs[code] = provenance.Result{Signed: true, Valid: true, Signer: "Sync Corp"}
 	e.HandleAccess(ev(200, code, desktopBait, 1))
-	if a := only(f); a == nil || a.Tier != config.TierWarn || a.Status != "open" || len(f.desktop) != 1 || len(f.phone) != 1 {
-		t.Fatalf("warn: %+v popups %v phone %v", a, f.desktop, f.phone)
+	if a := only(f); a == nil || a.Tier != config.TierWarn || a.Status != "open" || len(f.desktop) != 1 {
+		t.Fatalf("warn: %+v popups %v", a, f.desktop)
 	}
 	// Critical.
 	e, f = setup("balanced")
 	e.HandleAccess(ev(100, `C:\Users\bob\AppData\Local\Temp\x\stealer.exe`, desktopBait, 1))
-	if len(f.desktop) != 1 || len(f.phone) != 1 {
-		t.Fatalf("critical: popups %v phone %v", f.desktop, f.phone)
+	if len(f.desktop) != 1 {
+		t.Fatalf("critical: popups %v", f.desktop)
 	}
 	// A decoy being retired (the real app reading its own data).
 	e, f, bait, _ := browserUser(t, "balanced", 4410, explorerExe, nil)

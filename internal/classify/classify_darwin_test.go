@@ -25,8 +25,9 @@ type proc struct {
 func world(t *testing.T, procs map[uint32]proc) {
 	t.Helper()
 	old := view
-	t.Cleanup(func() { view = old; traceCache = map[uint32]traced{} })
+	t.Cleanup(func() { view = old; traceCache = map[uint32]traced{}; workspaces.m = map[wsKey][]string{} })
 	traceCache = map[uint32]traced{}
+	workspaces.m = map[wsKey][]string{}
 	rootOnly := func(p string) bool {
 		for _, d := range []string{"/usr/", "/bin/", "/sbin/", "/System/", "/Library/"} {
 			if strings.HasPrefix(p, d) {
@@ -112,6 +113,32 @@ func TestDarwinOrigins(t *testing.T) {
 		{name: "cat typed at a terminal",
 			procs: map[uint32]proc{60: {parent: 20, image: "/bin/cat", args: []string{"cat", "x"}, stdin: tty, tty: 0x10000003}},
 			pid:   60, tier: config.TierWarn, sweeps: true, reason: "run from a terminal"},
+		// A terminal nobody sits at: one a launch agent's script or an
+		// interpreter made for a shell (see heldTerminals).
+		{name: "a shell on a terminal script made for a launch agent",
+			procs: map[uint32]proc{
+				100: {parent: 1, image: "/usr/bin/script", args: []string{"script", "-q", "/dev/null", "/bin/zsh"}},
+				101: {parent: 100, image: "/bin/zsh", args: []string{"zsh"}, stdin: "/dev/ttys009", tty: 0x10000009},
+				102: {parent: 101, image: "/bin/cat", args: []string{"cat", "x"}, tty: 0x10000009}},
+			pid: 102, tier: config.TierWarn, reason: "in the background"},
+		{name: "a shell on a terminal python's pty module made for a launch agent",
+			procs: map[uint32]proc{
+				110: {parent: 1, image: "/usr/bin/python3", args: []string{"python3", "-c", "import pty; pty.spawn('/bin/zsh')"}},
+				111: {parent: 110, image: "/bin/zsh", args: []string{"zsh"}, stdin: "/dev/ttys010", tty: 0x1000000a},
+				112: {parent: 111, image: "/bin/cat", args: []string{"cat", "x"}, tty: 0x1000000a}},
+			pid: 112, tier: config.TierWarn},
+		{name: "script typed at Terminal",
+			procs: map[uint32]proc{
+				120: {parent: 20, image: "/usr/bin/script", args: []string{"script"}, stdin: tty, tty: 0x10000003},
+				121: {parent: 120, image: "/bin/zsh", args: []string{"zsh"}, stdin: "/dev/ttys011", tty: 0x1000000b},
+				122: {parent: 121, image: "/bin/cat", args: []string{"cat", "x"}, tty: 0x1000000b}},
+			pid: 122, tier: config.TierWarn, sweeps: true, reason: "run from a terminal"},
+		{name: "Terminal's login, then zsh",
+			procs: map[uint32]proc{
+				130: {parent: 10, image: "/usr/bin/login", args: []string{"login", "-pf", "a"}, tty: 0x1000000c},
+				131: {parent: 130, image: "/bin/zsh", args: []string{"-zsh"}, stdin: "/dev/ttys012", tty: 0x1000000c},
+				132: {parent: 131, image: "/bin/cat", args: []string{"cat", "x"}, tty: 0x1000000c}},
+			pid: 132, tier: config.TierWarn, sweeps: true, reason: "run from a terminal"},
 		{name: "cat started in the background",
 			procs: map[uint32]proc{60: {parent: 1, image: "/bin/cat", args: []string{"cat", "x"}}},
 			pid:   60, tier: config.TierWarn, reason: "in the background"},
@@ -161,6 +188,7 @@ func TestDarwinOrigins(t *testing.T) {
 			}
 			world(t, procs)
 			v, sweeps := verdict(tc.pid, procs[tc.pid].image)
+			noBudgetPass(t, tc.pid, procs[tc.pid].image, v)
 			if v.Tier != tc.tier || sweeps != tc.sweeps || v.Ignored != tc.ignored {
 				t.Errorf("tier %s sweeps %v ignored %v, want %s %v %v: %q", v.Tier, sweeps, v.Ignored, tc.tier, tc.sweeps, tc.ignored, v.Reasons)
 			}
@@ -179,6 +207,51 @@ func TestDarwinProtected(t *testing.T) {
 	}
 	if c.ProtectedProcess(dl + "Finder") {
 		t.Error("a program that calls itself Finder is protected")
+	}
+}
+
+// iTerm2 is never frozen only when it is iTerm2's developer's; and a live
+// process goes by the code it runs, not by the file now at its name.
+func TestDarwinProtectedITerm2(t *testing.T) {
+	const iterm = "/Applications/iTerm.app/Contents/MacOS/iTerm2"
+	world(t, session())
+	signer := ""
+	base, baseRunning := view.Verify, view.Running
+	t.Cleanup(func() { view.Verify, view.Running = base, baseRunning })
+	view.Verify = func(p string) provenance.Result {
+		if p == iterm {
+			return provenance.Result{Signed: true, Valid: true, Signer: signer}
+		}
+		return base(p)
+	}
+	c := &Classifier{}
+	for _, tc := range []struct {
+		signer string
+		want   bool
+	}{
+		{"George Nachman (H7V7XYVQ7D)", true},
+		{"Someone Else (H7V7XYVQ7D)", true},
+		{"George Nachman (ZZZZZ99999)", true}, // (the exact name: until a test Mac confirms the team)
+		{"Cleaner Labs LLC (ZZZZZ99999)", false},
+		{"George Nachman Tools (ZZZZZ99999)", false},
+	} {
+		signer = tc.signer
+		if got := c.ProtectedProcess(iterm); got != tc.want {
+			t.Errorf("iTerm2 signed by %q: protected %v, want %v", tc.signer, got, tc.want)
+		}
+	}
+	signer = "George Nachman (H7V7XYVQ7D)"
+	view.Running = func(pid uint32, image string) provenance.Result {
+		return provenance.Result{Signed: true, Error: "runs other code than the file at its name"}
+	}
+	if !c.ProtectedProcess(iterm) {
+		t.Fatal("the genuine file isn't protected")
+	}
+	if c.ProtectedRunning(4242, iterm) {
+		t.Error("a process running other code than iTerm2's file is protected by that file")
+	}
+	if !c.ProtectedRunning(0, iterm) {
+		t.Error("with no process known, the file should decide")
 	}
 }
 

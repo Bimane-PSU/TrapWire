@@ -1,7 +1,7 @@
 package origin
 
 import (
-	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -15,9 +15,7 @@ func Of(path string) *Origin {
 	o := &Origin{File: path}
 	q := xattr(path, "com.apple.quarantine")
 	if q != nil {
-		if f := strings.Split(string(q), ";"); len(f) >= 3 {
-			o.Via = clean(f[2])
-		}
+		o.Via, o.When = quarantine(string(q))
 	}
 	from := bplistStrings(xattr(path, "com.apple.metadata:kMDItemWhereFroms"))
 	if len(from) > 0 && useful(clean(from[0])) {
@@ -39,4 +37,14 @@ func xattr(path, name string) []byte {
 		return nil
 	}
 	return b[:n]
+}
+
+// Born is when the file was made on this Mac (its birth time; zero: not
+// known).
+func Born(path string) time.Time {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil || st.Btim.Sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(st.Btim.Sec, st.Btim.Nsec)
 }

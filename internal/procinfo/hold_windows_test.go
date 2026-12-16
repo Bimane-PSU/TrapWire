@@ -40,6 +40,26 @@ func busyChild(t *testing.T) (*exec.Cmd, func() bool) {
 	return c, running
 }
 
+// accomplice is what another program of the same user can do to a frozen
+// process: NtResumeProcess, and ResumeThread on each of its threads. Never
+// procinfo.Resume: that is ABA letting go, and since the freeze holds
+// (bc14bde5) it lets go of this process's own hold first, by design.
+func accomplice(pid uint32) {
+	ntCall(procNtResumeProc, pid)
+	ps, err := SystemProcesses(func(p uint32) bool { return p == pid })
+	if err != nil || len(ps) == 0 {
+		return
+	}
+	for _, th := range ps[0].Threads {
+		h, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, th.TID)
+		if err != nil {
+			continue
+		}
+		windows.ResumeThread(h)
+		windows.CloseHandle(h)
+	}
+}
+
 // The whole point of a hold: another program running as the same user can
 // undo a plain suspension with one call, but not a hold.
 func TestHoldSurvivesAnAccomplice(t *testing.T) {
@@ -53,7 +73,7 @@ func TestHoldSurvivesAnAccomplice(t *testing.T) {
 	if running() {
 		t.Fatal("still running after Suspend")
 	}
-	Resume(pid) // what an accomplice does
+	accomplice(pid)
 	if !running() {
 		t.Fatal("expected a plain suspension to be undone by a resume (the weakness a hold fixes)")
 	}
@@ -63,7 +83,7 @@ func TestHoldSurvivesAnAccomplice(t *testing.T) {
 		t.Fatalf("Hold: %v", err)
 	}
 	for i := 0; i < 5; i++ {
-		Resume(pid) // the accomplice again, repeatedly
+		accomplice(pid) // again, repeatedly
 	}
 	if running() {
 		t.Fatal("a held process was un-frozen by a plain resume")
@@ -115,7 +135,9 @@ func TestServiceDropsHoldsThatAreOffTheRecord(t *testing.T) {
 		t.Fatalf("Hold: %v", err)
 	}
 	made := time.Now()
-	Resume(pid) // the CLI's part; the hold is still on
+	// The CLI's part: a plain resume from another process (it has no hold
+	// of its own to let go of). The service's hold is still on.
+	accomplice(pid)
 	if running() {
 		t.Fatal("running while still held")
 	}

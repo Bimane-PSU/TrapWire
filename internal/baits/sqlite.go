@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -17,10 +18,10 @@ import (
 // passwords and cookies), and a per-install amount of free pages, like a
 // database that has seen deletions. Sizes differ from install to install.
 //
-// The writer below produces only what that needs: tables whose rows fit on
-// one page each, no indexes. (Chromium's own tables also carry UNIQUE
-// constraints; those would need index pages kept in step with the rows, and
-// nothing reading "SELECT … FROM logins" misses them.)
+// The writer below produces only what that needs: tables and indexes whose
+// rows fit on one page each. (The Chromium fakes leave out their tables'
+// UNIQUE constraints and so their indexes; Firefox's logins.db has all of
+// its own, sqlObject.)
 
 const sqlitePage = 4096
 
@@ -105,6 +106,98 @@ func sqlInt(x int64) (serial byte, body []byte) {
 	return 6, b
 }
 
+// sqlObject is one entry of the schema with its one page: a table (rows:
+// its rows, the row ID is the place in the list from 1) or an index (rows:
+// its entries in order, each the indexed values and then the row ID; sql ""
+// for the ones SQLite makes for UNIQUE and PRIMARY KEY).
+type sqlObject struct {
+	typ, name, tbl, sql string
+	rows                [][]any
+}
+
+// sqlIndexLeaf lays entries out on one index b-tree leaf page.
+func sqlIndexLeaf(page []byte, entries [][]any) {
+	be := binary.BigEndian
+	end := len(page)
+	ptr := 8
+	n := 0
+	for _, e := range entries {
+		rec := sqlRecord(e)
+		cell := append(sqlVarint(uint64(len(rec))), rec...)
+		if end-len(cell) < ptr+2+16 {
+			break
+		}
+		end -= len(cell)
+		copy(page[end:], cell)
+		be.PutUint16(page[ptr:], uint16(end))
+		ptr += 2
+		n++
+	}
+	page[0] = 0x0A // index leaf
+	be.PutUint16(page[3:], uint16(n))
+	be.PutUint16(page[5:], uint16(end))
+}
+
+// sqlCompare orders two index entries the way SQLite does (BINARY): NULL,
+// then numbers, then text by its bytes, then blobs; column by column.
+func sqlCompare(a, b []any) int {
+	class := func(v any) int {
+		switch v.(type) {
+		case nil:
+			return 0
+		case int, int64:
+			return 1
+		case string:
+			return 2
+		}
+		return 3
+	}
+	num := func(v any) int64 {
+		if i, ok := v.(int); ok {
+			return int64(i)
+		}
+		return v.(int64)
+	}
+	for i := 0; i < len(a) && i < len(b); i++ {
+		ca, cb := class(a[i]), class(b[i])
+		if ca != cb {
+			return ca - cb
+		}
+		switch ca {
+		case 1:
+			if x, y := num(a[i]), num(b[i]); x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		case 2:
+			if c := strings.Compare(a[i].(string), b[i].(string)); c != 0 {
+				return c
+			}
+		case 3:
+			if c := strings.Compare(string(a[i].([]byte)), string(b[i].([]byte))); c != 0 {
+				return c
+			}
+		}
+	}
+	return len(a) - len(b)
+}
+
+// sqlIndexOf: the entries of an index on table rows' columns cols, in order.
+func sqlIndexOf(rows [][]any, cols ...int) [][]any {
+	var out [][]any
+	for i, r := range rows {
+		e := make([]any, 0, len(cols)+1)
+		for _, c := range cols {
+			e = append(e, r[c])
+		}
+		out = append(out, append(e, i+1))
+	}
+	sort.SliceStable(out, func(i, j int) bool { return sqlCompare(out[i], out[j]) < 0 })
+	return out
+}
+
 // sqlLeaf lays rows out on one table b-tree leaf page. hdr is where the page
 // header starts (100 on the first page, after the file header). Rows that
 // don't fit are left out.
@@ -133,6 +226,15 @@ func sqlLeaf(page []byte, hdr int, rows [][]any) {
 // buildSQLite returns a database with the given tables, followed by free
 // pages (what deleting rows leaves behind), which is what makes its size vary.
 func buildSQLite(tables []sqlTable, free int) []byte {
+	objs := make([]sqlObject, len(tables))
+	for i, t := range tables {
+		objs[i] = sqlObject{typ: "table", name: t.name, tbl: t.name, sql: t.sql, rows: t.rows}
+	}
+	return buildSQLiteObjects(objs, free)
+}
+
+// buildSQLiteObjects: the same, for tables and indexes (page 2 on, in order).
+func buildSQLiteObjects(tables []sqlObject, free int) []byte {
 	be := binary.BigEndian
 	pages := 1 + len(tables)
 	if free > 0 {
@@ -142,8 +244,16 @@ func buildSQLite(tables []sqlTable, free int) []byte {
 
 	var schema [][]any
 	for i, t := range tables {
-		schema = append(schema, []any{"table", t.name, t.name, i + 2, t.sql})
-		sqlLeaf(db[(i+1)*sqlitePage:(i+2)*sqlitePage], 0, t.rows)
+		var sql any = t.sql
+		if sql == "" {
+			sql = nil
+		}
+		schema = append(schema, []any{t.typ, t.name, t.tbl, i + 2, sql})
+		if t.typ == "index" {
+			sqlIndexLeaf(db[(i+1)*sqlitePage:(i+2)*sqlitePage], t.rows)
+		} else {
+			sqlLeaf(db[(i+1)*sqlitePage:(i+2)*sqlitePage], 0, t.rows)
+		}
 	}
 	sqlLeaf(db[:sqlitePage], 100, schema)
 
@@ -253,6 +363,11 @@ func genLoginData(g *Gen) []byte {
 			webkitTime(created), 0, 0, 0, 1 + rint(40), nil, "", "", "", 0, 0, nil, nil, webkitTime(created.Add(time.Duration(rint(2000)) * time.Hour)),
 			nil, webkitTime(created), nil, nil, 0, 0, nil, nil})
 	}
+	// (And the NAS at home: a honey host, see honey.go.)
+	nas, created := "https://"+g.honeyHost("nas")+":5001/", past(500)
+	logins.rows = append(logins.rows, []any{nas, nas + "webapi/entry.cgi", "username", "admin", "passwd", chromeBlob(8 + rint(14)), "", nas,
+		webkitTime(created), 0, 0, 0, 2 + rint(30), nil, "", "", "", 0, 0, nil, nil, webkitTime(created.Add(time.Duration(rint(4000)) * time.Hour)),
+		nil, webkitTime(created), nil, nil, 0, 0, nil, nil})
 	seq := sqlTable{name: "sqlite_sequence", sql: "CREATE TABLE sqlite_sequence(name,seq)", rows: [][]any{{"logins", len(logins.rows) + rint(6)}}}
 	stats := sqlTable{name: "stats", sql: "CREATE TABLE stats (origin_domain VARCHAR NOT NULL, username_value VARCHAR, dismissal_count INTEGER, update_time INTEGER NOT NULL)"}
 	return buildSQLite([]sqlTable{sqlMeta(40), logins, seq, stats}, 2+rint(14))
@@ -329,4 +444,48 @@ func genMozCookies(g *Gen) []byte {
 			created.Add(400 * 24 * time.Hour).Unix(), created.Add(time.Duration(rint(500)) * time.Hour).UnixMicro(), created.UnixMicro(), 1, rint(2), 0, 0, 0, 2})
 	}
 	return buildSQLite([]sqlTable{cookies}, 20+rint(100))
+}
+
+// genFirefoxLoginsDB is the logins.db newer Firefox keeps saved passwords
+// in (Mozilla's logins component, schema version 5): Mozilla's own tables,
+// indexes and stored SQL (mozlogins_schema.go), the same logins as the
+// logins.json beside it (firefoxlogins.go) in the local table, the sync
+// mirror and breach tables empty. Each login's user name and password are
+// one encrypted blob (secFields, compact JWE), random bytes here.
+func genFirefoxLoginsDB(g *Gen) []byte {
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwe := func() string { // {"alg":"dir","enc":"A256GCM"}..iv.ciphertext.tag
+		return "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0.." + b64(randBytes(12)) + "." + b64(randBytes(40+rint(60))) + "." + b64(randBytes(16))
+	}
+	null := func(s string) any {
+		if s == "" {
+			return nil
+		}
+		return s
+	}
+	var rows [][]any
+	for _, l := range g.firefoxLogins() {
+		// id, origin, httpRealm, formActionOrigin, usernameField, passwordField, timesUsed,
+		// timeCreated, timeLastUsed, timePasswordChanged, timeLastBreachAlertDismissed,
+		// secFields, guid, local_modified, is_deleted, sync_status (2: new, never synced)
+		rows = append(rows, []any{nil, l.origin, nil, null(l.form), l.userField, l.passField, l.timesUsed,
+			l.created, l.used, l.change, nil, jwe(), l.guid, l.modified, 0, 2})
+	}
+	objs := make([]sqlObject, len(mozLoginsSchema))
+	copy(objs, mozLoginsSchema)
+	for i := range objs {
+		switch objs[i].name {
+		case "loginsL":
+			objs[i].rows = rows
+		case "sqlite_autoindex_loginsL_1": // guid UNIQUE
+			objs[i].rows = sqlIndexOf(rows, 12)
+		case "idx_loginsL_is_deleted_origin":
+			objs[i].rows = sqlIndexOf(rows, 14, 1)
+		case "sqlite_sequence":
+			objs[i].rows = [][]any{{"loginsL", len(rows)}}
+		}
+	}
+	db := buildSQLiteObjects(objs, 4+rint(20))
+	binary.BigEndian.PutUint32(db[60:], 5) // PRAGMA user_version = 5
+	return db
 }

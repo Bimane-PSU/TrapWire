@@ -14,6 +14,7 @@ package baits
 // lists the ones that exist.
 
 import (
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,6 +25,21 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
+
+// RecorderDirGone distinguishes a deleted Windows store folder from an
+// unavailable account root. A redirected drive can be disconnected at
+// cleanup. Keep its audit rule on record for the next attempt.
+func RecorderDirGone(u config.UserInfo, dir string, err error) bool {
+	if !errors.Is(err, os.ErrNotExist) || Refused(err) {
+		return false
+	}
+	for _, root := range []string{u.Profile, u.Desktop, u.Documents, u.Downloads, u.LocalAppData, u.RoamingAppData} {
+		if root != "" && paths.Same(dir, root) {
+			return false
+		}
+	}
+	return true
+}
 
 // Kinds of real store, for what to do about one that was read.
 const (
@@ -49,23 +65,64 @@ type Store struct {
 	Skip []string
 }
 
-// chromiumSecrets are the files of a Chromium-family browser (Chrome, Edge,
-// Brave…) that hold what stealers take, in every profile.
-var chromiumSecrets = []string{
-	"Local State", // the key that unlocks the passwords and cookies
-	"*/Login Data", "*/Login Data For Account", "*/Ya Passman Data",
-	"*/Cookies", "*/Network/Cookies",
-	"*/Web Data", // saved cards and autofill
-	"*/Local Extension Settings/" + metamaskID + "/*",
+// chromiumSecrets and firefoxSecrets are the files of a Chromium-family
+// browser (Chrome, Edge, Brave…) and of Firefox that hold what stealers
+// take, in every profile: the key that unlocks the passwords and cookies,
+// the passwords, cookies, saved cards, MetaMask's vault. extraStores are the
+// real stores no bait stands in for. All three come from the bait places
+// file (places.go): none without it.
+func chromiumSecrets() []string {
+	if inUse == nil {
+		return nil
+	}
+	return inUse.chromium
 }
 
-// firefoxSecrets are the same for Firefox, in every profile folder.
-var firefoxSecrets = []string{"*/logins.json", "*/key4.db", "*/cookies.sqlite"}
+func firefoxSecrets() []string {
+	if inUse == nil {
+		return nil
+	}
+	return inUse.firefox
+}
+
+func extraStores(u config.UserInfo) []Store {
+	if inUse == nil {
+		return nil
+	}
+	return inUse.extraStores(u)
+}
 
 // RealStores lists the real stores this person may have. planted lists the
 // bait IDs that are planted now (not retired): a decoy that's planted means
 // the real app isn't there, and its folder is fake.
+//
+// A browser profile bait planted inside a folder a planted decoy made (the
+// fake Brave on a PC without Brave: the decoy's root is BraveSoftware, the
+// profile baits go in BraveSoftware/Brave-Browser) isn't a real browser
+// either: without this, the decoy's own Default profile counted as "your
+// Brave" (the "I think I got hacked" list named a Brave that isn't there).
 func RealStores(u config.UserInfo, planted map[string]bool) []Store {
+	// The folders of planted decoys are fake, and so is any browser a fake
+	// profile would be planted in there: with Brave missing, the Brave decoy
+	// makes Brave's folder, and brave-profile's "real Brave" in it would be
+	// the decoy's own files (the recovery list said "MetaMask (Vivaldi)" and
+	// "Brave" on a Mac that had neither).
+	var fake []string
+	for _, s := range Catalog {
+		if s.Inside == nil && s.Root != nil && s.Kind != KindFile && planted[s.ID] {
+			if r := s.Root(u); r != "" {
+				fake = append(fake, r)
+			}
+		}
+	}
+	inFake := func(root string) bool {
+		for _, f := range fake {
+			if paths.Same(root, f) || paths.Under(root, f) {
+				return true
+			}
+		}
+		return false
+	}
 	var out []Store
 	for _, s := range Catalog {
 		var st Store
@@ -73,6 +130,9 @@ func RealStores(u config.UserInfo, planted map[string]bool) []Store {
 		switch {
 		case s.Inside != nil:
 			st, ok = insideStore(s, u)
+			if ok && inFake(st.Root) {
+				ok = false
+			}
 		case s.Root != nil && s.Kind != KindFile && !planted[s.ID]:
 			st, ok = decoyStore(s, u)
 		}
@@ -81,7 +141,18 @@ func RealStores(u config.UserInfo, planted map[string]bool) []Store {
 		}
 	}
 	out = append(out, extraStores(u)...)
-	return dedupe(out)
+	return dedupe(firefoxFamily(out)) // (firefoxfamily.go)
+}
+
+// underAny: p is one of roots or inside one.
+func underAny(p string, roots []string) bool {
+	p = filepath.Clean(p)
+	for _, r := range roots {
+		if p == r || strings.HasPrefix(p, r+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // insideStore is the real browser a bait profile was (or would be) planted in.
@@ -90,19 +161,23 @@ func insideStore(s Spec, u config.UserInfo) (Store, bool) {
 	if root == "" {
 		return Store{}, false
 	}
-	st := Store{ID: s.ID, Name: "your " + strings.TrimPrefix(s.Name, "extra profile inside your "), Kind: StoreBrowser, Root: root}
+	app := s.Name
+	if _, after, ok := strings.Cut(app, " inside your "); ok {
+		app = after // ("extra profile inside your Chrome", "first-in-line profile inside your Chrome")
+	}
+	st := Store{ID: s.ID, Name: "your " + app, Kind: StoreBrowser, Root: root}
 	if s.profilesFile() == firefoxIndex {
 		sub := ""
 		if s.ProfileDir != "" {
 			sub = filepath.ToSlash(s.ProfileDir) + "/"
 		}
-		for _, f := range firefoxSecrets {
+		for _, f := range firefoxSecrets() {
 			st.Files = append(st.Files, sub+f)
 		}
 		st.Skip = []string{sub + firefoxFolder(u, s.ID)}
 		return st, true
 	}
-	st.Files = append([]string(nil), chromiumSecrets...)
+	st.Files = append([]string(nil), chromiumSecrets()...)
 	st.Skip = []string{ProfileFolder(u, s.ID)}
 	return st, true
 }
@@ -121,10 +196,17 @@ func decoyStore(s Spec, u config.UserInfo) (Store, bool) {
 	if len(files) == 1 && paths.Same(files[0].Path, root) {
 		root = filepath.Dir(root) // the store is a single file (~/.git-credentials)
 	}
-	st := Store{ID: s.ID, Name: "your " + s.Name, Kind: storeKind(s), Root: root}
+	kind := storeKind(s)
+	st := Store{ID: s.ID, Name: "your " + s.Name, Kind: kind, Root: root}
 	seen := map[string]bool{}
 	for _, f := range files {
 		if !f.Audit {
+			continue
+		}
+		if kind == StoreBrowser && strings.Contains(filepath.ToSlash(f.Path), "/Local Storage/") {
+			// The sites' own storage (a fake browser's Discord login): a
+			// bait's lure, not one of the stores the recorder watches in a
+			// real browser, which writes and reads it all day.
 			continue
 		}
 		rel, err := filepath.Rel(root, f.Path)
@@ -138,6 +220,10 @@ func decoyStore(s Spec, u config.UserInfo) (Store, bool) {
 				parts[i] = "*"
 			case i == len(parts)-1 && seqName.MatchString(p):
 				parts[i] = "*" + filepath.Ext(p)
+			case i == len(parts)-1 && f.Alt != nil:
+				// A name picked for this install (Steam's ssfn file): the
+				// real one is any name the pool's have in common.
+				parts[i] = poolPrefix(f.Alt.Pool) + "*"
 			}
 		}
 		pat := strings.Join(parts, "/")
@@ -148,12 +234,26 @@ func decoyStore(s Spec, u config.UserInfo) (Store, bool) {
 	}
 	if st.Kind == StoreBrowser {
 		if strings.Contains(strings.ToLower(s.Name), "firefox") {
-			st.Files = appendNew(st.Files, prefixed(st.Files, firefoxSecrets)...)
+			st.Files = appendNew(st.Files, prefixed(st.Files, firefoxSecrets())...)
 		} else {
-			st.Files = appendNew(st.Files, prefixed(st.Files, chromiumSecrets)...)
+			st.Files = appendNew(st.Files, prefixed(st.Files, chromiumSecrets())...)
 		}
 	}
 	return st, len(st.Files) > 0
+}
+
+// poolPrefix is what every name of a pool starts with.
+func poolPrefix(pool []string) string {
+	if len(pool) == 0 {
+		return ""
+	}
+	pre := pool[0]
+	for _, n := range pool[1:] {
+		for !strings.HasPrefix(n, pre) {
+			pre = pre[:len(pre)-1]
+		}
+	}
+	return pre
 }
 
 // prefixed puts the folder the decoy's own patterns are in ("User Data/",
@@ -199,8 +299,7 @@ func storeKind(s Spec) string {
 	case "Credentials":
 		return StoreKeys
 	}
-	switch s.ID {
-	case "telegram", "discord":
+	if s.ID == "telegram" || s.ID == "discord" || strings.HasPrefix(s.ID, "discord-") {
 		return StoreSession
 	}
 	return StoreApp
@@ -218,6 +317,16 @@ func dedupe(in []Store) []Store {
 				if o.Kind == s.Kind && sameApp(o, s) {
 					if len(o.Skip) == 0 && len(s.Skip) > 0 {
 						out[i] = s
+					} else if len(s.Skip) > 0 && paths.Same(o.Root, s.Root) {
+						// Two fake profiles in one real browser (the extra one
+						// and the first-in-line one): neither is real.
+						out[i].Skip = appendNew(append([]string(nil), o.Skip...), s.Skip...)
+					} else if len(o.Skip) == 0 && len(s.Skip) == 0 && paths.Same(o.Root, s.Root) {
+						// One app's folder named twice (Linux's gcloud: the decoy
+						// knows its token databases, the developer keys' store
+						// the file every Google SDK reads): one store, every
+						// file of both.
+						out[i].Files = appendNew(append([]string(nil), o.Files...), s.Files...)
 					}
 					dup = true
 					break

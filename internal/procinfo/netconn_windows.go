@@ -157,3 +157,53 @@ func ConnOwner(local, remote netip.AddrPort) (uint32, error) {
 	}
 	return 0, nil
 }
+
+// Flow is one connection, or one socket sending datagrams, a process has
+// open: Remote is unset for a datagram socket (UDP keeps no peer).
+type Flow struct {
+	UDP           bool
+	Local, Remote netip.AddrPort
+}
+
+// Flows lists the connections (TCP, still carrying data: not listening,
+// closed or waiting out its end) and datagram sockets (UDP) pids have open.
+func Flows(pids []uint32) []Flow {
+	cs, _ := Connections(pids)
+	var out []Flow
+	for _, c := range cs {
+		local, err := netip.ParseAddrPort(c.Local)
+		if err != nil {
+			continue
+		}
+		f := Flow{Local: local}
+		switch c.Proto {
+		case "tcp", "tcp6":
+			switch c.State {
+			case "LISTEN", "CLOSED", "TIME_WAIT", "DELETE_TCB", "":
+				continue
+			}
+			if f.Remote, err = netip.ParseAddrPort(c.Remote); err != nil {
+				continue
+			}
+		case "udp", "udp6":
+			f.UDP = true
+		default:
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// AllFlows is Flows of every process.
+func AllFlows() []Flow {
+	snap, err := Snapshot()
+	if err != nil {
+		return nil
+	}
+	pids := make([]uint32, 0, len(snap))
+	for pid := range snap {
+		pids = append(pids, pid)
+	}
+	return Flows(pids)
+}

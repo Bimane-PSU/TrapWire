@@ -66,7 +66,7 @@ func TestLinuxCatalog(t *testing.T) {
 	if b := genGitCredentials(g); len(b) == 0 || b[len(b)-1] != '\n' {
 		t.Error("git-credentials: one URL per line")
 	}
-	if b := genAWSBackup(g); len(b) == 0 || containsCR(b) {
+	if b := lf(genAWSCredentials)(g); len(b) == 0 || containsCR(b) {
 		t.Error("the AWS backup should have Linux line endings")
 	}
 }
@@ -162,7 +162,7 @@ func TestPlantingAsTheOwner(t *testing.T) {
 	}
 
 	for _, b := range []*config.BaitState{bs, bs2} {
-		if err := Remove(b); err != nil {
+		if err := Remove(b, info); err != nil {
 			t.Errorf("Remove: %v", err)
 		}
 	}
@@ -203,5 +203,26 @@ func TestFirefoxProfileInside(t *testing.T) {
 	f.Close()
 	if !Adopted(s, u) {
 		t.Fatal("profiles.ini lists it, but it isn't seen as adopted")
+	}
+}
+
+// Fedora's Chromium is /usr/lib64/chromium-browser/chromium-browser (Debian's
+// /usr/lib/chromium/chromium, openSUSE's /usr/lib64/chromium/chromium): a
+// Fedora person using Chromium got no fake profile inside it ("you don't use
+// it"), found on a Fedora 45 KDE VM.
+func TestLinuxChromiumHostOnEveryDistribution(t *testing.T) {
+	s, ok := ByID("chromium-profile")
+	if !ok {
+		t.Fatal("no chromium-profile bait")
+	}
+	hosts := s.Host(config.UserInfo{Profile: "/home/u", RoamingAppData: "/home/u/.config"})
+	for _, want := range []string{"/usr/lib/chromium/chromium", "/usr/lib64/chromium/chromium", "/usr/lib64/chromium-browser/chromium-browser"} {
+		found := false
+		for _, h := range hosts {
+			found = found || h == want
+		}
+		if !found {
+			t.Errorf("chromium-profile's programs %q leave out %s", hosts, want)
+		}
 	}
 }

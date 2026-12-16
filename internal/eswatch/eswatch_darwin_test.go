@@ -3,6 +3,7 @@ package eswatch
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // Lines as eslogger writes them (trimmed: the real ones carry stat blocks
@@ -19,6 +20,9 @@ func collect(t *testing.T, baits []string, lines ...string) ([]Event, []Exec) {
 	t.Helper()
 	w := New()
 	w.Sync(baits)
+	for k := range w.added {
+		w.added[k] = time.Time{} // baits since long before these lines
+	}
 	var evs []Event
 	var execs []Exec
 	w.OnEvent = func(e Event) { evs = append(evs, e) }
@@ -39,6 +43,21 @@ func TestReadsAndWrites(t *testing.T) {
 	if e.Op != Read || e.Path != bait || e.Proc.PID != 53306 || e.Proc.PPID != 53300 || e.Proc.Image != "/bin/cat" ||
 		!e.Proc.Platform || e.Proc.UID != 501 || e.Proc.TTY != "/dev/ttys003" || e.At.IsZero() {
 		t.Errorf("%+v", e)
+	}
+}
+
+// /Users is a firmlink to /System/Volumes/Data/Users: the same file named
+// the second way is the bait. (Its case is the disk's: macOS hands eslogger
+// the name on disk, whatever spelling the opener used.)
+func TestReadThroughTheDataVolume(t *testing.T) {
+	bait := "/Users/a/Library/Application Support/Exodus/exodus.wallet/seed.seco"
+	line := strings.Replace(openLine, `"path":"/Users/a/Library/Application Support/Exodus/exodus.wallet/seed.seco"`, `"path":"/System/Volumes/Data/Users/a/Library/Application Support/Exodus/exodus.wallet/seed.seco"`, 1)
+	evs, _ := collect(t, []string{bait}, line)
+	if len(evs) != 1 || evs[0].Op != Read || evs[0].Path != bait {
+		t.Fatalf("%+v", evs)
+	}
+	if onDataVolume("/System/Volumes/Data") != "/System/Volumes/Data" || onDataVolume("/System/Volumes/DataX/a") != "/System/Volumes/DataX/a" {
+		t.Error("only the volume's own prefix, then a folder")
 	}
 }
 
@@ -79,9 +98,30 @@ func TestFinderLogLine(t *testing.T) {
 	}
 }
 
+func TestAliasFollowsWatchSet(t *testing.T) {
+	w := New()
+	const path = "/Users/a/Test.txt"
+	const alias = "/tmp/other"
+	w.Sync([]string{path})
+	w.AddAlias(alias, path)
+	w.Sync([]string{strings.ToLower(path)})
+	if !w.Watching(alias) {
+		t.Fatal("lost a retained bait's alias")
+	}
+	w.Sync(nil)
+	if w.Watching(alias) {
+		t.Fatal("removed bait's alias is still watched")
+	}
+	w.AddAlias(alias, path)
+	if w.Watching(alias) {
+		t.Fatal("late link event revived a removed bait")
+	}
+}
+
 func TestAlias(t *testing.T) {
 	w := New()
 	w.Sync([]string{"/Users/a/Documents/passwords.txt"})
+	w.added["/users/a/documents/passwords.txt"] = time.Time{}
 	w.AddAlias("/tmp/P", "/Users/a/Documents/passwords.txt")
 	var evs []Event
 	w.OnEvent = func(e Event) { evs = append(evs, e) }
@@ -94,5 +134,97 @@ func TestAlias(t *testing.T) {
 	w.read(strings.NewReader(`{"process":{"audit_token":{"euid":501,"pid":802},"executable":{"path":"/bin/rm"}},"event_type":32,"time":"2026-11-21T12:09:23Z","event":{"unlink":{"target":{"path":"/tmp/P"}}}}` + "\n"))
 	if len(evs) != 0 || w.Watching("/tmp/P") {
 		t.Fatalf("removing the link: %+v, still watched: %v", evs, w.Watching("/tmp/P"))
+	}
+}
+
+// What happened to a file before it became a bait (its own program writing
+// it, just before `aba bait add --file`) isn't reported when eslogger tells
+// of it a moment later; what happens after is.
+func TestBeforeItWasABait(t *testing.T) {
+	bait := "/Users/a/Library/Application Support/Exodus/exodus.wallet/seed.seco"
+	w := New()
+	w.Sync([]string{bait})
+	k := strings.ToLower(bait)
+	added := w.added[k] // now, with the monotonic clock
+	at := func(d time.Duration) Event {
+		return Event{Path: bait, At: added.Round(0).Add(d), Got: time.Now()}
+	}
+	if !w.before(at(-time.Second)) {
+		t.Error("a write a second before it became a bait, heard of just now, was judged")
+	}
+	if w.before(at(time.Millisecond)) {
+		t.Error("an open after it became a bait was skipped")
+	}
+	if w.before(at(-time.Minute)) {
+		t.Error("an open a minute before (a clock set back?) was skipped")
+	}
+	// Heard of long after the file became a bait: judged, whatever the clock says.
+	old := Event{Path: bait, At: added.Round(0).Add(-time.Second), Got: added.Add(time.Minute)}
+	if w.before(old) {
+		t.Error("an event heard of a minute after the file became a bait was skipped")
+	}
+	// Through eslogger's lines: the write from before is dropped, the read after isn't.
+	w.added[k] = time.Now()
+	var evs []Event
+	w.OnEvent = func(e Event) { evs = append(evs, e) }
+	stamp := func(line string, d time.Duration) string {
+		return strings.Replace(line, `"time":"2026-11-21T12:09:22Z"`, `"time":"`+w.added[k].Add(d).UTC().Format(time.RFC3339Nano)+`"`, 1)
+	}
+	read := strings.Replace(openLine, `"time":"2026-11-21T12:09:22.076352006Z"`, `"time":"2026-11-21T12:09:22Z"`, 1)
+	w.read(strings.NewReader(stamp(writeLine, -time.Second) + "\n" + stamp(read, 100*time.Millisecond) + "\n"))
+	if len(evs) != 1 || evs[0].Op != Read {
+		t.Fatalf("want only the read after it became a bait, got %+v", evs)
+	}
+	// Synced again (another bait added): the time stays the first one.
+	first := w.added[k]
+	w.Sync([]string{bait, "/Users/a/x"})
+	if !w.added[k].Equal(first) {
+		t.Error("a bait's time was reset by a later sync")
+	}
+}
+
+// Fork and exit events keep ABA's record of which process started which:
+// the new process with the one that started it (original_ppid stays when
+// it's handed to launchd), and the ending one with when.
+func TestForkAndExit(t *testing.T) {
+	w := New()
+	var forks []Process
+	var exits []Process
+	var exitAt []time.Time
+	w.OnFork = func(p Process) { forks = append(forks, p) }
+	w.OnExit = func(p Process, at time.Time) { exits = append(exits, p); exitAt = append(exitAt, at) }
+	w.read(strings.NewReader(
+		`{"process":{"audit_token":{"euid":501,"pid":900},"ppid":899,"executable":{"path":"/bin/bash"},"start_time":"2026-12-09T10:00:00.000000Z"},"event_type":11,"time":"2026-12-09T10:00:05.000000Z","event":{"fork":{"child":{"audit_token":{"euid":501,"pid":901},"ppid":900,"original_ppid":900,"executable":{"path":"/bin/bash"},"start_time":"2026-12-09T10:00:05.000000Z"}}}}` + "\n" +
+			`{"process":{"audit_token":{"euid":501,"pid":901},"ppid":1,"original_ppid":900,"executable":{"path":"/usr/bin/python3"},"start_time":"2026-12-09T10:00:05.000000Z"},"event_type":15,"time":"2026-12-09T10:01:00.000000Z","event":{"exit":{"stat":0}}}` + "\n"))
+	if len(forks) != 1 || forks[0].PID != 901 || forks[0].OrigPPID != 900 || forks[0].Started.IsZero() {
+		t.Fatalf("forks: %+v", forks)
+	}
+	if len(exits) != 1 || exits[0].PID != 901 || exits[0].PPID != 1 || exits[0].OrigPPID != 900 || !exitAt[0].Equal(time.Date(2026, 12, 9, 10, 1, 0, 0, time.UTC)) {
+		t.Fatalf("exits: %+v %v", exits, exitAt)
+	}
+}
+
+// Changes under a watched prefix (a wallet's app bundle) are handed to
+// OnChange: a write, a rename into it, a new file; nothing else, and
+// nothing next to it.
+func TestChanges(t *testing.T) {
+	w := New()
+	w.SyncChanges([]string{"/Applications/Exodus.app"})
+	var got []Event
+	w.OnChange = func(e Event) { got = append(got, e) }
+	lines := []string{
+		`{"process":{"audit_token":{"euid":501,"pid":10},"executable":{"path":"/tmp/x"}},"event_type":10,"time":"2026-12-09T12:00:00Z","event":{"open":{"fflag":3,"file":{"path":"/Applications/Exodus.app/Contents/Resources/app.asar"}}}}`,
+		`{"process":{"audit_token":{"euid":501,"pid":11},"executable":{"path":"/bin/mv"}},"event_type":25,"time":"2026-12-09T12:00:00Z","event":{"rename":{"source":{"path":"/tmp/new.asar"},"destination_type":0,"destination":{"existing_file":{"path":"/Applications/Exodus.app/Contents/Resources/app.asar"}}}}}`,
+		`{"process":{"audit_token":{"euid":501,"pid":12},"executable":{"path":"/tmp/y"}},"event_type":13,"time":"2026-12-09T12:00:00Z","event":{"create":{"destination_type":1,"destination":{"new_path":{"dir":{"path":"/Applications/Exodus.app/Contents/Frameworks"},"filename":"evil.dylib"}}}}}`,
+		// Read only; and a file in a look-alike folder: not changes.
+		`{"process":{"audit_token":{"euid":501,"pid":13},"executable":{"path":"/tmp/z"}},"event_type":10,"time":"2026-12-09T12:00:00Z","event":{"open":{"fflag":1,"file":{"path":"/Applications/Exodus.app/Contents/Resources/app.asar"}}}}`,
+		`{"process":{"audit_token":{"euid":501,"pid":14},"executable":{"path":"/tmp/z"}},"event_type":10,"time":"2026-12-09T12:00:00Z","event":{"open":{"fflag":2,"file":{"path":"/Applications/Exodus.app2/x"}}}}`,
+	}
+	w.read(strings.NewReader(strings.Join(lines, "\n") + "\n"))
+	if len(got) != 3 {
+		t.Fatalf("%+v", got)
+	}
+	if got[0].Proc.PID != 10 || got[1].Kind != "rename" || got[1].Alias != "/tmp/new.asar" || got[2].Path != "/Applications/Exodus.app/Contents/Frameworks/evil.dylib" {
+		t.Errorf("%+v", got)
 	}
 }

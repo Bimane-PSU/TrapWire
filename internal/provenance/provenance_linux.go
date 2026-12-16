@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
 // Verify says who made the program (or script) at path.
@@ -59,7 +61,49 @@ func Verify(path string) Result {
 	if pkg := Owner(real); pkg != "" {
 		return Result{Signed: true, Valid: true, Signer: pkg}
 	}
+	if r, ok := abaApp(real, systemFiles); ok {
+		return r
+	}
 	return Result{Error: "no package owns it (an administrator put it there)"}
+}
+
+// files is how abaApp looks at files (made up in tests).
+type files struct {
+	resolve  func(string) (string, error)
+	rootOnly func(string) (bool, string)
+	owner    func(string) string
+}
+
+var systemFiles = files{resolve: filepath.EvalSymlinks, rootOnly: RootOnly, owner: Owner}
+
+// abaApp vouches for ABA's own desktop app in ABA's program folder
+// (paths.InstalledApp): `aba install` copies it there from ABA's package,
+// and ABA's signed updates replace it there, so no package lists that copy.
+// It's ABA's package's when that very path is the file (no other name, no
+// other folder), it and every folder to it are root's alone, and a package
+// owns the packaged app (paths.PackagedApp), root's alone too. Never by the
+// program's name or its contents: a copy anywhere else is judged like any
+// other program. (Without this, ABA judged its own app as a program that had
+// just arrived where installed software goes, and froze it when the toolkit
+// read a file in the home folder for it.)
+func abaApp(real string, fs files) (Result, bool) {
+	if real != paths.InstalledApp() {
+		return Result{}, false
+	}
+	if ok, _ := fs.rootOnly(real); !ok {
+		return Result{}, false
+	}
+	pk, err := fs.resolve(paths.PackagedApp())
+	if err != nil || pk != paths.PackagedApp() {
+		return Result{}, false
+	}
+	if ok, _ := fs.rootOnly(pk); !ok {
+		return Result{}, false
+	}
+	if pkg := fs.owner(pk); pkg != "" {
+		return Result{Signed: true, Valid: true, Signer: pkg}, true
+	}
+	return Result{}, false
 }
 
 // sandboxed names the snap or system-wide flatpak a file is part of. Both
@@ -118,19 +162,26 @@ func RootOnly(path string) (ok bool, why string) {
 	if !cached || time.Since(e.at) > time.Minute {
 		e = roEntry{ok: true, at: time.Now()}
 		cur := "/"
+		missing := false
 		for _, part := range append([]string{""}, strings.Split(strings.Trim(dir, "/"), "/")...) {
 			cur = filepath.Join(cur, part)
 			if w := writable(cur); w != "" {
 				e.ok, e.why = false, w
+				missing = isMissing(cur)
 				break
 			}
 		}
-		roMu.Lock()
-		if len(roCache) > 4096 {
-			roCache = map[string]roEntry{}
+		// (A folder that isn't there yet isn't remembered: an installer
+		// makes it a moment later, and its program wasn't to be judged
+		// as one in a folder you can write to for a minute after.)
+		if !missing {
+			roMu.Lock()
+			if len(roCache) > 4096 {
+				roCache = map[string]roEntry{}
+			}
+			roCache[dir] = e
+			roMu.Unlock()
 		}
-		roCache[dir] = e
-		roMu.Unlock()
 	}
 	if !e.ok {
 		return false, e.why
@@ -139,6 +190,12 @@ func RootOnly(path string) (ok bool, why string) {
 		return false, w
 	}
 	return true, ""
+}
+
+// isMissing: nothing is at p.
+func isMissing(p string) bool {
+	var st unix.Stat_t
+	return unix.Lstat(p, &st) != nil
 }
 
 // writable says why p could be changed by someone other than root ("" if it

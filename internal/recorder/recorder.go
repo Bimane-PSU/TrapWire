@@ -3,9 +3,7 @@
 // counterparts of the baits, see baits.RealStores), and of which process made
 // it.
 //
-// It never raises an alert and never acts. It's read only after a catch:
-// when a program has tripped a bait and is frozen, the autopsy (package
-// autopsy) asks it "did this program, or anything it started, open any of
+// The record can answer "did this program, or anything it started, open any of
 // the real things, and could you have seen it if it had?". The second half
 // matters as much as the first: an answer of "nothing" is only worth
 // something if the recorder was watching that store, for the whole time the
@@ -195,11 +193,17 @@ const absent = "absent"
 func (r *Recorder) Lost(from, to time.Time, why string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n := len(r.lapses); n > 0 && r.lapses[n-1].Why == why && !from.After(r.lapses[n-1].To.Add(time.Second)) {
-		if to.After(r.lapses[n-1].To) {
-			r.lapses[n-1].To = to
+	if n := len(r.lapses); n > 0 && r.lapses[n-1].Why == why {
+		prev := &r.lapses[n-1]
+		if !from.After(prev.To.Add(time.Second)) && !to.Before(prev.From.Add(-time.Second)) {
+			if from.Before(prev.From) {
+				prev.From = from
+			}
+			if to.After(prev.To) {
+				prev.To = to
+			}
+			return
 		}
-		return
 	}
 	r.lapses = append(r.lapses, Lapse{From: from, To: to, Why: why})
 	if len(r.lapses) > 1000 {
@@ -221,7 +225,7 @@ func (r *Recorder) NoteStore(storeID string, o Open) {
 	if o.At.IsZero() {
 		o.At = r.now()
 	}
-	key := strings.Join([]string{storeID, o.Path, itoa(o.PID), itoa(uint32(o.Start.Unix())), itoa(o.PPID)}, "|")
+	key := strings.Join([]string{storeID, o.Path, itoa(o.PID), o.Start.UTC().Format(time.RFC3339Nano), itoa(o.PPID)}, "|")
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if e := r.byKey[key]; e != nil && o.Start.IsZero() && o.At.Sub(e.last) > splitAfter {
@@ -307,4 +311,28 @@ func itoa(n uint32) string {
 		n /= 10
 	}
 	return string(b[i:])
+}
+
+// Opened is one process's opens of one real store's file, for the Activity
+// page (which lists who read your stores; the recorder itself never says).
+type Opened struct {
+	Open
+	Store       string // the store's ID
+	First, Last time.Time
+	Count       int
+}
+
+// OpenedSince lists what was first opened after since (each process's
+// opens of each file once: the first time it's seen), oldest first.
+func (r *Recorder) OpenedSince(since time.Time) []Opened {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Opened
+	for _, e := range r.byKey {
+		if e.first.After(since) {
+			out = append(out, Opened{Open: e.Open, Store: e.store, First: e.first, Last: e.last, Count: e.count})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].First.Before(out[j].First) })
+	return out
 }

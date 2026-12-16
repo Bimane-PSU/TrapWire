@@ -22,11 +22,19 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/adminprompt"
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/alerts"
 )
 
 const (
@@ -43,8 +51,14 @@ var (
 
 type desktop struct {
 	conn    *dbus.Conn
-	actions bool // shows buttons
-	markup  bool // reads the body as markup: <, > and & must be escaped
+	sig     chan *dbus.Signal // what happens to notifications (watch)
+	actions bool              // shows buttons
+	markup  bool              // reads the body as markup: <, > and & must be escaped
+	// stop: this popup was told to go (the service stopped its unit once
+	// the alert was dealt with): the notification is taken down with it,
+	// or the desktop keeps it, and shows it later, for an alert long gone.
+	stop   <-chan os.Signal
+	closer func(id uint32) // tests: instead of CloseNotification
 }
 
 // sessionBus connects to this user's session bus, the one the service named
@@ -90,31 +104,93 @@ func (d *desktop) text(s string) string {
 // 2 critical (stays until dismissed); timeout in ms, -1 for the desktop's
 // default, 0 for never.
 func (d *desktop) show(replaces uint32, icon, title, body string, actions []string, urgency byte, timeout int32) (uint32, error) {
+	return d.notify(replaces, icon, title, d.text(body), actions, urgency, timeout)
+}
+
+// notify is show for a body that's ready (escaped already, where the
+// desktop reads markup).
+func (d *desktop) notify(replaces uint32, icon, title, body string, actions []string, urgency byte, timeout int32) (uint32, error) {
 	hints := map[string]dbus.Variant{"urgency": dbus.MakeVariant(urgency)}
 	if len(actions) > 0 {
 		hints["resident"] = dbus.MakeVariant(true)
 	}
+	// ABA's own icon where the app is installed, so the desktop shows it as
+	// ABA's: GNOME puts it beside "A Better Antivirus" at the top. Never the
+	// desktop-entry hint: GNOME 46 (Ubuntu 24.04) silently drops every
+	// notification that names an installed app's entry, not only ABA's
+	// (checked with notify-send and Nautilus's, the Terminal's), while the
+	// same notification with an icon file shows.
+	if _, err := os.Stat(paths.AppIcon()); err == nil {
+		icon = paths.AppIcon()
+	}
 	var id uint32
 	err := d.conn.Object(notifyName, notifyPath).Call(notifyIface+".Notify", 0,
-		appName, replaces, icon, title, d.text(body), actions, hints, timeout).Store(&id)
+		appName, replaces, icon, title, body, actions, hints, timeout).Store(&id)
 	return id, err
 }
 
-// Toast shows a desktop notification (best effort, non-blocking).
-func Toast(title, body string) {
+// Show shows a desktop notification: the headline as its summary, the
+// sentence as its text and the reason under it (in italics where the
+// desktop reads markup). A catch that's critical is "critical" (it stays
+// until it's closed, on desktops that keep those), a note is "low". Where
+// the desktop shows buttons and the app is installed, it has "Details"
+// (and a click on it does the same): the app opens on the alert, asking
+// for an administrator's password as from the menu. Then this waits, in
+// the background of the notify command, until it's clicked or closed.
+func Show(w Words) {
 	d, err := openDesktop()
 	if err != nil {
 		lastToastErr = err.Error()
 		return
 	}
 	defer d.conn.Close()
-	id, err := d.show(0, "dialog-information", title, body, nil, 1, -1)
+	icon, urgency, timeout := "dialog-warning", byte(1), int32(-1)
+	switch w.Style {
+	case StyleStopped, StyleDanger:
+		icon, urgency, timeout = "dialog-error", 2, 0
+	case StyleNote:
+		icon, urgency = "dialog-information", 0
+	case StyleTest:
+		icon = "dialog-information"
+	}
+	body := d.text(w.Body)
+	if w.Reason != "" {
+		if d.markup {
+			body += "\n<i>" + d.text(w.Reason) + "</i>"
+		} else {
+			body += "\n" + w.Reason
+		}
+	}
+	var acts []string
+	if label := detailsLabel(w); label != "" && d.actions && AppAvailable() {
+		acts = []string{"default", label, ButtonDetails, label}
+	}
+	if len(acts) > 0 {
+		if err := d.watch(); err != nil {
+			acts = nil
+		}
+	}
+	id, err := d.notify(0, icon, w.Head, body, acts, urgency, timeout)
 	if err != nil {
 		lastToastErr = err.Error()
 		return
 	}
 	lastID = id
+	if w.Tag != "" {
+		rememberNote(notesFile(), w.Tag, id)
+	}
+	if len(acts) == 0 {
+		return
+	}
+	if key := d.wait(id, 24*time.Hour); key == "default" || key == ButtonDetails {
+		if _, err := openAlertWindow(&alerts.Alert{ID: w.Alert}); err != nil {
+			lastToastErr = err.Error()
+		}
+	}
 }
+
+// Toast shows a notification with only a title and a body.
+func Toast(title, body string) { Show(Words{Style: StyleWarn, Head: title, Body: body, Alarm: true}) }
 
 // answer is one button: what messageBox returns for it, and its label.
 type answer struct {
@@ -185,12 +261,14 @@ func messageBox(title, text string, flags uint32) int32 {
 	for _, a := range answers {
 		acts = append(acts, a.key, a.label)
 	}
-	if err := d.conn.AddMatchSignal(dbus.WithMatchObjectPath(notifyPath), dbus.WithMatchInterface(notifyIface)); err != nil {
+	if err := d.watch(); err != nil {
 		lastToastErr = err.Error()
 		return 0
 	}
-	sig := make(chan *dbus.Signal, 16)
-	d.conn.Signal(sig)
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer signal.Stop(stop)
+	d.stop = stop
 	id, err := d.show(lastID, icon, title, body, acts, urgency, 0)
 	if err != nil {
 		lastToastErr = err.Error()
@@ -198,12 +276,35 @@ func messageBox(title, text string, flags uint32) int32 {
 	}
 	// Like a message box, it waits for you; not forever (a desktop that
 	// forgets to say a notification went away would keep this here).
-	limit := time.After(24 * time.Hour)
+	key := d.wait(id, 24*time.Hour)
+	for _, a := range answers {
+		if a.key == key {
+			return a.id
+		}
+	}
+	return 0
+}
+
+// watch starts listening for what happens to notifications (before one is
+// shown, so no answer is missed).
+func (d *desktop) watch() error {
+	if err := d.conn.AddMatchSignal(dbus.WithMatchObjectPath(notifyPath), dbus.WithMatchInterface(notifyIface)); err != nil {
+		return err
+	}
+	d.sig = make(chan *dbus.Signal, 16)
+	d.conn.Signal(d.sig)
+	return nil
+}
+
+// wait is the action notification id's button was pressed for ("" when it
+// was closed, or after limit: then it's closed).
+func (d *desktop) wait(id uint32, limit time.Duration) string {
+	end := time.After(limit)
 	for {
 		select {
-		case s, ok := <-sig:
+		case s, ok := <-d.sig:
 			if !ok {
-				return 0
+				return ""
 			}
 			if len(s.Body) < 2 {
 				continue
@@ -214,23 +315,26 @@ func messageBox(title, text string, flags uint32) int32 {
 			switch s.Name {
 			case notifyIface + ".ActionInvoked":
 				key, _ := s.Body[1].(string)
-				for _, a := range answers {
-					if a.key == key {
-						d.close(id)
-						return a.id
-					}
-				}
+				d.close(id)
+				return key
 			case notifyIface + ".NotificationClosed":
-				return 0
+				return ""
 			}
-		case <-limit:
+		case <-d.stop:
 			d.close(id)
-			return 0
+			return ""
+		case <-end:
+			d.close(id)
+			return ""
 		}
 	}
 }
 
 func (d *desktop) close(id uint32) {
+	if d.closer != nil {
+		d.closer(id)
+		return
+	}
 	d.conn.Object(notifyName, notifyPath).Call(notifyIface+".CloseNotification", 0, id)
 }
 
@@ -238,7 +342,7 @@ func (d *desktop) close(id uint32) {
 // an administrator's password (pkexec). Where that can't be done, a
 // notification says what to type instead.
 func RunElevated(exe string, args ...string) error {
-	typed := "sudo aba " + strings.Join(args, " ")
+	typed := "sudo aba " + strings.Join(slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == FromPopup }), " ")
 	pk := ""
 	for _, p := range []string{"/usr/bin/pkexec", "/bin/pkexec"} {
 		if _, err := os.Stat(p); err == nil {
@@ -250,7 +354,7 @@ func RunElevated(exe string, args ...string) error {
 	if pk == "" {
 		err = errors.New("pkexec isn't installed")
 	} else {
-		cmd := exec.Command(pk, append([]string{exe}, args...)...)
+		cmd := adminprompt.Command(pk, append([]string{exe}, args...)...)
 		out, rerr := cmd.CombinedOutput()
 		if rerr == nil {
 			return nil
@@ -274,9 +378,8 @@ func RunElevated(exe string, args ...string) error {
 // owns it").
 const vouchLabel = "Package"
 
-// askReport shows the autopsy popup: a notification with two buttons, "Show
-// full report" (the answer is true) and "Close", where the desktop shows
-// buttons.
-func askReport(title, headline, text string, icon uint32) bool {
-	return messageBox(title, headline+"\n\n"+text+"\n\nYes = "+showReportLabel+"\nNo = Close", mbYesNo|icon) == idYes
-}
+// elevatePrompt names the window RunElevated brings up (see desktop_darwin.go).
+const elevatePrompt = "your desktop's own administrator password window"
+
+// Note shows a notification that's only news.
+func Note(title, body string) { Show(Words{Style: StyleNote, Head: title, Body: body}) }

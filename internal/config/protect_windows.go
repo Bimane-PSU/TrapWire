@@ -4,13 +4,21 @@ package config
 // control lists on the data folder, and a named mutex for the state lock.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"testing"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
 // restrictSecrets leaves the secrets file to SYSTEM + Administrators only, no
@@ -62,15 +70,22 @@ func unprotect(b []byte) ([]byte, error) {
 }
 
 const (
-	// SYSTEM + Administrators: full. Nobody else, not even to read.
-	privateSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	// SYSTEM + Administrators: full. Nobody else, not even to read. Owned
+	// by the Administrators group from the moment it's made, whatever
+	// Windows' "default owner" policy says (SetSDDL sets only the access
+	// list).
+	privateSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 	// The public folder: Users may read.
 	publicSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
 )
 
 // lockDir makes dir (and everything already in it) private, except for its
-// public subfolder.
+// public subfolder. A dir that isn't an administrator's (see claimDir) is
+// moved aside first, and a new one made.
 func lockDir(dir, public string) error {
+	if err := claimDir(dir); err != nil {
+		return err
+	}
 	for _, d := range []string{dir, public} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
@@ -91,6 +106,43 @@ var stateLockName = `Global\ABAStateLock`
 var inProcess sync.Mutex
 
 func lockState() (func(), error) {
+	return lockMutex(&inProcess, lockName(stateLockName), "state lock")
+}
+
+var configInProcess sync.Mutex
+
+func lockConfig() (func(), error) {
+	return lockMutex(&configInProcess, lockName(`Global\ABAConfigLock`), "config lock")
+}
+
+// lockName is the machine-wide lock's name. In tests (only) the lock is the
+// data folder's the test uses: a test pointed at a folder of its own never
+// takes the installed service's lock (a test run on a PC with ABA installed
+// made the service wait for it, up to 30 s a time). A test test pointed at
+// the installed ABA's own folder, on purpose, shares the service's lock, as
+// the CLI does.
+func lockName(base string) string {
+	if !testing.Testing() || !strings.HasPrefix(base, `Global\`) {
+		return base
+	}
+	d := filepath.Clean(paths.DataDir())
+	if strings.EqualFold(d, filepath.Clean(paths.InstalledDataDir())) {
+		return base
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(d)))
+	return `Local\` + strings.TrimPrefix(base, `Global\`) + "-test-" + hex.EncodeToString(sum[:6])
+}
+
+// alertsLockName: LockAlerts (the service and the CLI, as stateLockName).
+var alertsLockName = `Global\ABAAlertsLock`
+
+var alertsInProcess sync.Mutex
+
+func lockAlerts() (func(), error) {
+	return lockMutex(&alertsInProcess, lockName(alertsLockName), "alerts lock")
+}
+
+func lockMutex(inProcess *sync.Mutex, lockName, what string) (func(), error) {
 	inProcess.Lock()
 	// Pin this goroutine to its OS thread while holding the mutex: Go may
 	// otherwise move it, and ReleaseMutex from a different thread fails
@@ -101,7 +153,7 @@ func lockState() (func(), error) {
 		inProcess.Unlock()
 		return nil, err
 	}
-	name, _ := windows.UTF16PtrFromString(stateLockName)
+	name, _ := windows.UTF16PtrFromString(lockName)
 	// Explicit DACL: whichever of SYSTEM (service) or an elevated admin (CLI)
 	// creates the mutex first, the other must be able to open it.
 	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)")
@@ -111,12 +163,12 @@ func lockState() (func(), error) {
 	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
 	h, err := windows.CreateMutex(sa, false, name)
 	if err != nil && h == 0 {
-		return fail(fmt.Errorf("state lock: %w", err))
+		return fail(fmt.Errorf("%s: %w", what, err))
 	}
 	ev, err := windows.WaitForSingleObject(h, 30_000)
 	if err != nil || (ev != windows.WAIT_OBJECT_0 && ev != windows.WAIT_ABANDONED) {
 		windows.CloseHandle(h)
-		return fail(fmt.Errorf("state lock: timed out"))
+		return fail(fmt.Errorf("%s: timed out", what))
 	}
 	return func() {
 		windows.ReleaseMutex(h)
@@ -128,3 +180,12 @@ func lockState() (func(), error) {
 
 // readableByAll opens the published status file to everyone. The public folder's permissions are inherited by what's written into it.
 func readableByAll(path string) error { return nil }
+
+// makeSealDir makes the settings seal's folder administrators' only, not
+// inheriting from the data folder (seal.go).
+func makeSealDir(dir string) error {
+	if err := makePrivateDir(dir); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}

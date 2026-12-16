@@ -1,52 +1,5 @@
 package netguard
 
-// On Linux the network is cut with nftables, the kernel's firewall, spoken to
-// directly over netlink (no `nft` program needed).
-//
-// The firewall can't tell programs apart by their file, the way the Windows
-// Filtering Platform does, but it can tell which control group a connection
-// was made in. So cutting a program off is two halves:
-//
-//   - its running processes are moved into a control group of their own,
-//     file-access-monitor.blocked (see procinfo.Disconnect), and so is every
-//     process that starts the program later: the service watches the file
-//     with fanotify and moves whoever executes it, inside its execve(), before
-//     it runs an instruction of it. Whatever they start is born in the group.
-//   - one table, inet file_access_monitor, drops every packet sent or received
-//     through a connection made in that group. Loopback included: a stealer
-//     can't hand its loot to a local proxy either.
-//
-// Isolating the machine adds rules to the same table that drop every new
-// connection, in or out, and forwarded traffic (containers, VMs), except:
-// loopback; connections made by ABA's service (its control group,
-// system.slice/file-access-monitor.service), so the phone alert still gets
-// out; the DHCP and IPv6 neighbour traffic that keeps the machine's address,
-// so that the service still can. Like Windows' filters, it leaves connections
-// that were open before alone: an administrator's SSH session to a server
-// survives isolating it, so they can still run `aba release` on it. DNS goes
-// through the system's resolver, which is cut off too; ABA reaches the alert
-// server by the addresses it remembered (see notify.Dialer).
-//
-// What is in force is also written down, in a root-only file, so it comes
-// back however the rules went away: the service puts it in place again when
-// it starts (after a reboot too) and checks every second that the table is
-// still there. The rules themselves live in the kernel: they stay when the
-// service stops or crashes. Only root can change them; nothing running as
-// you can (that takes CAP_NET_ADMIN, which "root" inside a container or a
-// user namespace of its own doesn't have over this machine's firewall).
-//
-// No nftables (an old or stripped-down kernel, or a container that isn't
-// allowed to touch the firewall): ABA says so, in the alert and in `aba
-// doctor`, and doesn't fall back to iptables. The legacy iptables interface
-// can only be driven by its own program and matches control groups only on
-// some kernels; on such a machine, a frozen program still can't send
-// anything, and "turn off the network adapters" still isolates.
-//
-// A program the system vouches for (a package owns it, in a folder only root
-// can write to) is never cut off as a whole: bash, python3 or cat is every
-// program's, and cutting the file off would cut off the system's own
-// services. What ABA froze of it stays frozen, and isolation still applies.
-
 import (
 	"encoding/binary"
 	"encoding/json"
@@ -76,14 +29,26 @@ const TableName = "file_access_monitor"
 const (
 	tagCut     = "aba:cut-off"
 	tagIsolate = "aba:isolate"
+	tagClosed  = "aba:closed"
+	tagOffline = "aba:offline"
 )
+
+// closedMark is the firewall mark of a socket a caught process had open
+// when it was caught (closeOpen): every packet of it is dropped, sent or
+// received.
+const closedMark = 0x0aba0c10
 
 // ---- what is in force, on record ----
 
 type record struct {
 	Isolated bool      `json:"isolated,omitempty"`
+	Closed   bool      `json:"closed,omitempty"` // connections were closed by mark (closedMark)
 	Permit   string    `json:"permit,omitempty"` // control group isolation lets through: the service's
 	Programs []program `json:"programs,omitempty"`
+	// Offline are the folders marked untrusted whose programs are kept
+	// offline (see KeepOffline): the offline group's rules are in place
+	// while there's one, and what starts a program from one goes into it.
+	Offline []string `json:"offline,omitempty"`
 }
 
 type program struct {
@@ -91,7 +56,9 @@ type program struct {
 	File string `json:"file,omitempty"` // paths.FileID of the file when it was cut off
 }
 
-func (r *record) empty() bool { return !r.Isolated && len(r.Programs) == 0 }
+func (r *record) empty() bool {
+	return !r.Isolated && !r.Closed && len(r.Programs) == 0 && len(r.Offline) == 0
+}
 
 func (r *record) has(path string) bool {
 	for _, p := range r.Programs {
@@ -102,8 +69,11 @@ func (r *record) has(path string) bool {
 	return false
 }
 
-func recordFile() string { return filepath.Join(paths.DataDir(), "network.json") }
-func lockFile() string   { return filepath.Join(paths.RunDir(), "network.lock") }
+// Where the record and its lock are (tests swap them).
+var (
+	recordFile = func() string { return filepath.Join(paths.DataDir(), "network.json") }
+	lockFile   = func() string { return filepath.Join(paths.RunDir(), "network.lock") }
+)
 
 func load() (*record, error) {
 	r := &record{}
@@ -144,20 +114,11 @@ var procMu sync.Mutex // the service changes the record from several goroutines
 // CLI and the service share. A change that adds something is only kept if it
 // could be put in force; taking something away is kept either way.
 func update(adds bool, change func(r *record)) (*record, error) {
-	procMu.Lock()
-	defer procMu.Unlock()
-	if err := os.MkdirAll(paths.RunDir(), 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(lockFile(), os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC, 0o600)
+	unlock, err := lockRecord()
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		return nil, err
-	}
-	defer unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	defer unlock()
 	r, err := load()
 	if err != nil && adds {
 		return nil, err
@@ -171,6 +132,31 @@ func update(adds bool, change func(r *record)) (*record, error) {
 		return r, err
 	}
 	return r, aerr
+}
+
+// lockRecord takes the lock on the record that the CLI and the service share
+// (and procMu, for the service's own goroutines).
+func lockRecord() (unlock func(), err error) {
+	procMu.Lock()
+	if err := os.MkdirAll(filepath.Dir(lockFile()), 0o700); err != nil {
+		procMu.Unlock()
+		return nil, err
+	}
+	f, err := os.OpenFile(lockFile(), os.O_CREATE|os.O_RDWR|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		procMu.Unlock()
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		procMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+		procMu.Unlock()
+	}, nil
 }
 
 // ---- the firewall ----
@@ -240,6 +226,16 @@ func apply(r *record) error {
 			return fmt.Errorf("the control group for cut-off programs: %w", err)
 		}
 	}
+	var offID uint64
+	if len(r.Offline) > 0 {
+		g, err := procinfo.OfflineGroup()
+		if err == nil {
+			offID, err = procinfo.CgroupID(g)
+		}
+		if err != nil {
+			return fmt.Errorf("the control group for programs kept offline: %w", err)
+		}
+	}
 	c.AddTable(t)
 	if exists {
 		c.DelTable(t)
@@ -255,6 +251,18 @@ func apply(r *record) error {
 	if cutID != 0 {
 		add(out, tagCut, concat(cgroupIs(1, cutID), counted(drop()))...)
 		add(in, tagCut, concat(cgroupIs(1, cutID), counted(drop()))...)
+	}
+	if r.Closed || cutID != 0 {
+		// Connections a caught process had open before it was caught: they
+		// keep the control group they were made in, so the rule above
+		// doesn't see them; their sockets carry closedMark (closeOpen).
+		add(out, tagClosed, concat(metaMarkIs(closedMark), counted(drop()))...)
+		add(in, tagClosed, concat(socketMarkIs(closedMark), counted(drop()))...)
+	}
+	if offID != 0 {
+		// Kept offline: everything but what stays on this machine.
+		add(out, tagOffline, concat(cgroupIs(1, offID), ifnameNot(expr.MetaKeyOIFNAME, "lo"), counted(drop()))...)
+		add(in, tagOffline, concat(cgroupIs(1, offID), ifnameNot(expr.MetaKeyIIFNAME, "lo"), counted(drop()))...)
 	}
 	if r.Isolated {
 		fwd := chain("fwd", nftables.ChainHookForward)
@@ -322,11 +330,65 @@ func depth(group string) uint32 {
 	return n
 }
 
+// ifnameNot: the packet's interface isn't name.
+func ifnameNot(key expr.MetaKey, name string) []expr.Any {
+	b := make([]byte, 16)
+	copy(b, name)
+	return []expr.Any{
+		&expr.Meta{Key: key, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpNeq, Register: 1, Data: b},
+	}
+}
+
+// KeepOffline puts the folders marked untrusted whose programs are to stay
+// offline on record (nil: none): their rules go in place, and from now on
+// what starts a program from one of them is moved into the offline group
+// inside its execve(), before it runs an instruction of it (see Guard).
+// Processes already running are the caller's to move
+// (procinfo.KeepOffline).
+func KeepOffline(folders []string) error {
+	adds := len(folders) > 0
+	_, err := update(adds, func(r *record) { r.Offline = append([]string(nil), folders...) })
+	kick()
+	return err
+}
+
+// BlockOffline: on Linux a program is kept offline by its process (the
+// offline group, see KeepOffline), not its file.
+func BlockOffline(path string) error { return nil }
+
+// UnblockOffline: nothing is kept for a file on Linux.
+func UnblockOffline(path string) error { return nil }
+
+// OfflineUpFront reports whether programs kept offline are blocked before
+// they send anything on this system (a control group the firewall drops).
+func OfflineUpFront() bool { return Available() == nil }
+
 func ifname(key expr.MetaKey, name string) []expr.Any {
 	b := make([]byte, 16) // IFNAMSIZ, zero-padded
 	copy(b, name)
 	return []expr.Any{
 		&expr.Meta{Key: key, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: b},
+	}
+}
+
+// metaMarkIs: the packet carries mark (sent by a socket with it).
+func metaMarkIs(mark uint32) []expr.Any {
+	b := make([]byte, 4)
+	binary.NativeEndian.PutUint32(b, mark)
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyMARK, Register: 1},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: b},
+	}
+}
+
+// socketMarkIs: the packet is for a socket of this machine's with mark.
+func socketMarkIs(mark uint32) []expr.Any {
+	b := make([]byte, 4)
+	binary.NativeEndian.PutUint32(b, mark)
+	return []expr.Any{
+		&expr.Socket{Key: expr.SocketKeyMark, Register: 1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: b},
 	}
 }
@@ -364,8 +426,6 @@ func udpPort(offset uint32, port uint16) []expr.Any {
 
 // ---- the functions every system has ----
 
-// Isolate blocks all new connections in and out except loopback and ABA's
-// service (selfExe's control group, so phone alerts still get out).
 func Isolate(selfExe string) error {
 	_, err := update(true, func(r *record) {
 		r.Isolated = true
@@ -415,10 +475,16 @@ func BlockProgram(path string) error {
 		return err
 	}
 	var errs []string
-	for _, pid := range running(r) {
+	pids := running(r)
+	for _, pid := range pids {
 		if err := procinfo.Disconnect(pid); err != nil {
 			errs = append(errs, err.Error())
 		}
+	}
+	if err := closeOpen(pids); err != nil && !errors.Is(err, unix.ENOSYS) {
+		// (ENOSYS: a kernel before 5.6 can't hand ABA the sockets; what it
+		// had open stays open, the rest of the cut holds.)
+		errs = append(errs, err.Error())
 	}
 	kick()
 	if len(errs) > 0 {
@@ -426,6 +492,47 @@ func BlockProgram(path string) error {
 	}
 	return nil
 }
+
+// IsCut reports whether the program at path is on the record of programs
+// cut off the network (BlockProgram: a catch's cut, and every start of it).
+func IsCut(path string) bool {
+	r, err := load()
+	return err == nil && path != "" && r.has(path)
+}
+
+// CutProcesses is for a catch of a program the whole machine shares (bash,
+// cat, python3: BlockProgram refuses those). The processes caught are
+// frozen, which stops them sending anything new; the connections they had
+// open are closed (closeOpen), so what was already on its way stops too.
+// They aren't moved into the cut-off group (that would need undoing when you
+// let them run again): a connection they open after that works.
+func CutProcesses(pids []uint32) (bool, error) {
+	if len(pids) == 0 {
+		return false, nil
+	}
+	return true, closeOpen(pids)
+}
+
+// closeOpen closes the connections the processes pids have open right now:
+// a connection keeps the control group it was made in, so moving a process
+// into the cut-off group, or freezing it, leaves one it had open alone, and
+// the kernel would go on sending what was already handed to it. Each of its
+// sockets is given closedMark, and the table drops every packet with it.
+func closeOpen(pids []uint32) error {
+	if len(pids) == 0 {
+		return nil
+	}
+	if _, err := update(true, func(r *record) { r.Closed = true }); err != nil {
+		return err
+	}
+	if _, err := markSockets(pids, closedMark); err != nil {
+		return fmt.Errorf("closing the connections it had open: %w", err)
+	}
+	return nil
+}
+
+// markSockets marks the processes' sockets (tests swap it).
+var markSockets = procinfo.MarkSockets
 
 // UnblockProgram removes a program block, and lets its processes back on the
 // network.
@@ -506,6 +613,7 @@ func RemoveAll() error {
 	if err := procinfo.RemoveCutOff(); err != nil && first == nil {
 		first = err
 	}
+	procinfo.RemoveOffline()
 	if err := os.Remove(recordFile()); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
 		first = err
 	}
@@ -578,6 +686,9 @@ type Guard struct {
 
 	mu     sync.Mutex
 	marked map[fileKey]string
+	dirs   map[fileKey]string // folders kept offline (and those in them), watched for execs
+	off    []string           // the folders kept offline
+	dirsAt time.Time          // when they were last walked
 	kick   chan struct{}
 	stop   chan struct{}
 	once   sync.Once
@@ -601,7 +712,7 @@ func kick() {
 // group is new after every start, and after a reboot nothing is in place),
 // and keeps it there until Close.
 func StartGuard(logf func(format string, args ...any)) *Guard {
-	g := &Guard{logf: logf, fd: -1, marked: map[fileKey]string{}, kick: make(chan struct{}, 1), stop: make(chan struct{})}
+	g := &Guard{logf: logf, fd: -1, marked: map[fileKey]string{}, dirs: map[fileKey]string{}, kick: make(chan struct{}, 1), stop: make(chan struct{})}
 	r, err := update(false, func(r *record) {
 		if r.Isolated {
 			r.Permit = servicePermit()
@@ -720,12 +831,41 @@ func (g *Guard) sync() {
 		}
 	}
 	g.syncMarks(r)
-	for _, pid := range running(r) {
-		if procinfo.CutOff(pid) || procinfo.Frozen(pid) {
+	g.syncDirs(r)
+	g.cutRunning()
+}
+
+// Process calls cutRunning makes (tests swap them).
+var (
+	runningOf  = running
+	isCutOff   = procinfo.CutOff
+	isFrozen   = procinfo.Frozen
+	disconnect = procinfo.Disconnect
+)
+
+// cutRunning cuts off every process outside the group that runs a program
+// still cut off. Under the record's lock, from the record as it is now: a
+// release (UnblockProgram, from the CLI too) takes the program off the record
+// and then moves its processes back, so a record read before it would cut a
+// just-released process off again, and nothing would ever move it back.
+func (g *Guard) cutRunning() {
+	unlock, err := lockRecord()
+	if err != nil {
+		g.logf("network: %v", err)
+		return
+	}
+	defer unlock()
+	r, err := load()
+	if err != nil {
+		g.logf("network: %v", err)
+		return
+	}
+	for _, pid := range runningOf(r) {
+		if isCutOff(pid) || isFrozen(pid) {
 			continue
 		}
 		img, _ := procinfo.ImagePath(pid)
-		if err := procinfo.Disconnect(pid); err != nil {
+		if err := disconnect(pid); err != nil {
 			g.logf("network: cut off pid %d (%s): %v", pid, img, err)
 		} else {
 			g.logf("network: pid %d (%s) runs a program that is cut off; cut it off too", pid, img)
@@ -773,6 +913,80 @@ func (g *Guard) syncMarks(r *record) {
 		}
 		unix.Close(fd)
 	}
+}
+
+// maxOfflineDirs bounds the folders watched for execs inside the folders
+// kept offline.
+const maxOfflineDirs = 4096
+
+// syncDirs watches each folder kept offline, and the folders inside it,
+// for programs being started from them (a directory's mark covers the
+// files right in it). New subfolders are found at the next look.
+func (g *Guard) syncDirs(r *record) {
+	if g.fd < 0 {
+		return
+	}
+	// (A walk through the folders every 30 seconds, or when they change:
+	// not at every look.)
+	g.mu.Lock()
+	same := strings.Join(g.off, "\x00") == strings.Join(r.Offline, "\x00")
+	fresh := time.Since(g.dirsAt) < 30*time.Second
+	g.mu.Unlock()
+	if same && fresh {
+		return
+	}
+	want := map[fileKey]string{}
+	for _, top := range r.Offline {
+		filepath.WalkDir(top, func(p string, d os.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if len(want) >= maxOfflineDirs {
+				return filepath.SkipDir
+			}
+			var st unix.Stat_t
+			if unix.Lstat(p, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				want[keyOf(&st)] = p
+			}
+			return nil
+		})
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.off = append([]string(nil), r.Offline...)
+	g.dirsAt = time.Now()
+	for k, p := range g.dirs {
+		if _, ok := want[k]; !ok {
+			delete(g.dirs, k)
+			unix.FanotifyMark(g.fd, unix.FAN_MARK_REMOVE, g.mask()|unix.FAN_EVENT_ON_CHILD, unix.AT_FDCWD, p)
+		}
+	}
+	for k, p := range want {
+		if _, ok := g.dirs[k]; ok {
+			continue
+		}
+		if err := unix.FanotifyMark(g.fd, unix.FAN_MARK_ADD|unix.FAN_MARK_ONLYDIR, g.mask()|unix.FAN_EVENT_ON_CHILD, unix.AT_FDCWD, p); err != nil {
+			g.logf("network: watch %s for programs started from it: %v", p, err)
+			continue
+		}
+		g.dirs[k] = p
+	}
+}
+
+// offlineFile: the file open at fd is in a folder kept offline.
+func (g *Guard) offlineFile(fd int32) (string, bool) {
+	p, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(int(fd)))
+	if err != nil {
+		return "", false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, d := range g.off {
+		if paths.Under(p, d) {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 const metaLen = 24 // sizeof(struct fanotify_event_metadata)
@@ -833,6 +1047,13 @@ func (g *Guard) started(fd, pid int32, mask uint64, own bool) {
 		g.mu.Lock()
 		p, ok := g.marked[keyOf(&st)]
 		g.mu.Unlock()
+		if !ok {
+			if f, off := g.offlineFile(fd); off {
+				if err := procinfo.KeepOffline(uint32(pid)); err != nil {
+					g.logf("network: pid %d started %s, from a folder kept offline, and couldn't be kept offline: %v", pid, f, err)
+				}
+			}
+		}
 		if ok {
 			if err := procinfo.Disconnect(uint32(pid)); err != nil {
 				g.logf("network: pid %d started %s, which is cut off, and couldn't be cut off too: %v", pid, p, err)
@@ -913,3 +1134,19 @@ func setUp(fd int, name string, up bool) error {
 	ifr.SetUint16(fl)
 	return unix.IoctlIfreq(fd, unix.SIOCSIFFLAGS, ifr)
 }
+
+// Tidy: a closed connection's mark goes with its socket; the two rules for
+// it stay with the table.
+func Tidy() error { return nil }
+
+// CutCaught cuts the internet of the processes pids the moment a catch
+// freezes them: frozen, they can't open a connection (the freeze stops
+// every thread, a later one too), so what's left is what they had open,
+// which is closed (CutProcesses).
+func CutCaught(pids []uint32) error {
+	_, err := CutProcesses(pids)
+	return err
+}
+
+// UncutCaught: nothing stays in place per process here.
+func UncutCaught(pids []uint32) {}

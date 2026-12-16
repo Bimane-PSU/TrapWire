@@ -10,59 +10,24 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
-// Secrets hold credentials for phone alerts and canary tokens. The file is
-// encrypted with a key the operating system keeps for this machine (DPAPI on
-// Windows) and only the system and administrators may open it, so malware
-// running as the user can't read your webhook or SMTP password. Both halves
-// are in protect_<os>.go.
+// Secrets are encrypted with a machine key and restricted to administrators.
 type Secrets struct {
-	Phone  PhoneConfig  `json:"phone"`
-	Canary CanaryConfig `json:"canary"`
+	DestinationRevision string          `json:"phoneRevision,omitempty"`
+	Destination         json.RawMessage `json:"phone"`
+	Beacon              BeaconConfig    `json:"canary"`
 
-	// ClipboardSeed (hex) is what the clipboard bait's addresses and their
-	// keys are made from (see clipbait.Keys).
-	ClipboardSeed string `json:"clipboardSeed,omitempty"`
+	AddressSeed string `json:"clipboardSeed,omitempty"`
+
+	Reputation json.RawMessage `json:"virustotal,omitempty"`
+	Heartbeat  json.RawMessage `json:"quiet,omitempty"`
 }
 
-type PhoneConfig struct {
-	Kind     string         `json:"kind"` // "" | ntfy | pushover | discord | email
-	Ntfy     NtfyConfig     `json:"ntfy,omitempty"`
-	Pushover PushoverConfig `json:"pushover,omitempty"`
-	Discord  DiscordConfig  `json:"discord,omitempty"`
-	Email    EmailConfig    `json:"email,omitempty"`
-}
-
-type NtfyConfig struct {
-	Server string `json:"server"` // default https://ntfy.sh
-	Topic  string `json:"topic"`
-	Token  string `json:"token,omitempty"`
-}
-
-type PushoverConfig struct {
-	AppToken string `json:"appToken"`
-	UserKey  string `json:"userKey"`
-}
-
-type DiscordConfig struct {
-	WebhookURL string `json:"webhookUrl"`
-}
-
-type EmailConfig struct {
-	Host        string `json:"host"`
-	Port        int    `json:"port"`
-	Username    string `json:"username"`
-	Password    string `json:"password"`
-	From        string `json:"from"`
-	To          string `json:"to"`
-	ImplicitTLS bool   `json:"implicitTls"` // port 465 style
-}
-
-type CanaryConfig struct {
+type BeaconConfig struct {
 	Email  string        `json:"email,omitempty"`
-	Tokens []CanaryToken `json:"tokens,omitempty"`
+	Tokens []BeaconToken `json:"tokens,omitempty"`
 }
 
-type CanaryToken struct {
+type BeaconToken struct {
 	Kind      string `json:"kind"` // aws_keys | web
 	Token     string `json:"token"`
 	AuthToken string `json:"authToken"`
@@ -70,33 +35,6 @@ type CanaryToken struct {
 	BaitID    string `json:"baitId"`
 	// Kind-specific payload (access key id/secret/region, or URL).
 	Data map[string]string `json:"data"`
-}
-
-func (p PhoneConfig) Enabled() bool { return p.Kind != "" }
-
-func (p PhoneConfig) Describe() string {
-	switch p.Kind {
-	case "ntfy":
-		srv := p.Ntfy.Server
-		if srv == "" {
-			srv = "https://ntfy.sh"
-		}
-		return "ntfy (" + strings.TrimSuffix(srv, "/") + "/" + mask(p.Ntfy.Topic) + ")"
-	case "pushover":
-		return "Pushover"
-	case "discord":
-		return "Discord webhook"
-	case "email":
-		return "Email to " + p.Email.To
-	}
-	return "off"
-}
-
-func mask(s string) string {
-	if len(s) <= 4 {
-		return "****"
-	}
-	return s[:2] + strings.Repeat("*", len(s)-4) + s[len(s)-2:]
 }
 
 func LoadSecrets() (*Secrets, error) {

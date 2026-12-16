@@ -4,21 +4,21 @@ package cli
 var words = struct {
 	watchedBy, welcomeWatch, welcomeNote, testNothingLeaves, testNetwork string
 	uninstallShort, uninstallDesc, uninstallDone                         string
-	signed, unsigned, learnWarning, noRules, ignoreExample, tricks       string
+	signed, unsigned, trustWarning, noRules, ignoreExample, tricks       string
 	catalogShort, renameShort, instantLong                               string
 	demoTitle, demoSummary, demoBait, demoImage                          string
 }{
 	watchedBy:         "%d planted, watched by Windows' own file auditing",
 	welcomeWatch:      "Watches them with Windows' own file auditing",
 	welcomeNote:       "no driver, no scanning, no slowdown",
-	testNothingLeaves: "You'll watch it get frozen and see the alert popup. Nothing leaves your PC.",
-	testNetwork:       "exactly the way a stealer would. Nothing leaves your PC and your network isn't touched.",
+	testNothingLeaves: "You'll watch it get frozen and see the alert popup. The test program runs locally.",
+	testNetwork:       "exactly the way a stealer would. It runs locally.",
 	uninstallShort:    "Remove it and every bait, restoring Windows",
 	uninstallDesc:     "Removes the service, every bait and any network blocks, and puts Windows' audit setting\nback the way it was.",
 	uninstallDone:     " Windows' settings are back to how they were.",
 	signed:            "  signed: ",
 	unsigned:          "  UNSIGNED",
-	learnWarning:      "Only ignore software you recognise. Unsigned programs are almost never safe to ignore.",
+	trustWarning:      "Only trust software you recognise. Unsigned programs are almost never safe to trust.",
 	noRules:           "No ignore rules (Defender and Windows Search are always ignored).",
 	ignoreExample:     `  aba ignore add "C:\Program Files\Backblaze\bztransmit64.exe" --signer Backblaze`,
 	tricks:            "--allow-tricks needs --signer for a program outside Program Files and Windows: anything could be put at that path later",

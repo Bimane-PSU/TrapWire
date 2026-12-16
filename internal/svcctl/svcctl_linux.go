@@ -11,9 +11,11 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 )
 
@@ -58,7 +60,10 @@ func firstLine(s string) string {
 // without root.
 func Status() (State, error) {
 	if _, err := os.Stat(unitFile); err != nil {
-		return NotInstalled, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return NotInstalled, nil
+		}
+		return Unknown, err
 	}
 	// is-active exits non-zero for anything but "active": the word is what counts.
 	out, err := systemctl("is-active", Unit)
@@ -75,10 +80,19 @@ func Status() (State, error) {
 	case "inactive", "failed":
 		return Stopped, nil
 	}
-	return Unknown, nil
+	if err != nil {
+		return Unknown, err
+	}
+	return Unknown, fmt.Errorf("unexpected systemd service state %q", out)
 }
 
 // unitText is the unit: root, started at boot, restarted if it ever dies.
+// Remove any temporary DNS override left by an earlier installation.
+// ExecStopPost records how the service exited.
+// ($SERVICE_RESULT, given to ExecStopPost: systemd.exec(5); "watchdog" when
+// it ended the service for no WATCHDOG=1 in time), so the next run can count
+// a restart by systemd's own watchdog as one for a hang (LastEnd; round 7).
+// "$$" is systemd's way of writing a "$" for the shell.
 //
 // It is deliberately not sandboxed with systemd's hardening options: the
 // service has to see the real file system (bait files in home folders), every
@@ -93,6 +107,9 @@ After=local-fs.target
 Type=notify
 NotifyAccess=main
 ExecStart="` + exe + `" service run
+ExecStopPost=-/bin/sh -c 'if [ -e ` + paths.LegacyDNSFile + ` ]; then rm -f ` + paths.LegacyDNSFile + `; systemctl try-restart systemd-resolved.service; fi'
+ExecStopPost=-/bin/sh -c 'echo "$$SERVICE_RESULT" > ` + LastEndFile + `'
+WatchdogSec=20
 Restart=always
 RestartSec=2
 TimeoutStartSec=60
@@ -134,8 +151,8 @@ func Start() error {
 	return nil
 }
 
-// Stop stops the service and waits until it's gone (no service: nothing to do).
-func Stop() error {
+// stop stops the service and waits until it's gone (no service: nothing to do).
+func stop() error {
 	if st, _ := Status(); st == NotInstalled || st == Stopped {
 		return nil
 	}
@@ -145,15 +162,25 @@ func Stop() error {
 
 // Delete stops the service and unregisters it (no service: nothing to do).
 func Delete() error {
+	expectStop(config.StopByABA)
 	if _, err := os.Stat(unitFile); err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
-	systemctl("stop", Unit)
-	systemctl("disable", Unit)
+	if _, err := systemctl("stop", Unit); err != nil {
+		return err
+	}
+	if _, err := systemctl("disable", Unit); err != nil {
+		return err
+	}
 	if err := os.Remove(unitFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	systemctl("daemon-reload")
+	if _, err := systemctl("daemon-reload"); err != nil {
+		return err
+	}
 	systemctl("reset-failed", Unit)
 	return nil
 }
@@ -177,4 +204,133 @@ func Send(sig Signal) error {
 		return errors.New("the service isn't running")
 	}
 	return unix.Kill(pid, s)
+}
+
+// RefreshUnit rewrites the unit when it isn't what this version installs
+// (an update replaces the program, not the unit), and has systemd read it
+// again. The running service keeps running.
+func RefreshUnit(exe string) (bool, error) {
+	return refreshUnitAt(unitFile, exe, func() error { _, err := systemctl("daemon-reload"); return err })
+}
+
+func refreshUnitAt(file, exe string, reload func() error) (bool, error) {
+	want := unitText(exe)
+	if b, err := os.ReadFile(file); err == nil && string(b) == want {
+		return false, nil
+	}
+	if err := os.WriteFile(file, []byte(want), 0o644); err != nil {
+		return false, err
+	}
+	return true, reload()
+}
+
+// LastEndFile is where the unit notes why the service's last run ended
+// (see unitText): under /run, which only root writes and which is emptied
+// at every start of the computer.
+const LastEndFile = "/run/aba-service-ended"
+
+// LastEnd is why the service's last run ended, as systemd said it ("" not
+// known), and when it was noted; the note is taken away, so that it counts
+// once.
+func LastEnd() (why string, at time.Time) {
+	fi, err := os.Lstat(LastEndFile)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64 {
+		return "", time.Time{}
+	}
+	b, err := os.ReadFile(LastEndFile)
+	os.Remove(LastEndFile)
+	if err != nil {
+		return "", time.Time{}
+	}
+	return strings.TrimSpace(string(b)), fi.ModTime()
+}
+
+// Show is one property of the service's unit, as systemd has it (MainPID...).
+func Show(prop string) (string, error) {
+	out, err := systemctl("show", "-p", prop, "--value", Unit)
+	return firstLine(out), err
+}
+
+// Restart stops and starts the service, waiting until it's protecting again.
+func Restart() error {
+	expectStop(config.StopForRestart)
+	if _, err := systemctl("restart", Unit); err != nil {
+		return fmt.Errorf("%w (see %s, and `journalctl -u %s`)", err, paths.LogFile(), Unit)
+	}
+	return nil
+}
+
+// Name is how the service is listed: its systemd unit.
+func Name() string { return Unit }
+
+// Program is the program the unit runs (its ExecStart).
+func Program() (string, error) {
+	b, err := os.ReadFile(unitFile)
+	if err != nil {
+		return "", err
+	}
+	return execStart(string(b))
+}
+
+func execStart(unit string) (string, error) {
+	for _, l := range strings.Split(unit, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "ExecStart="); ok {
+			return firstArg(v), nil
+		}
+	}
+	return "", fmt.Errorf("%s has no ExecStart", unitFile)
+}
+
+// Enabled reports whether the service starts with the computer.
+func Enabled() (bool, error) {
+	out, err := systemctl("is-enabled", Unit)
+	state := strings.TrimSpace(out)
+	switch state {
+	case "enabled":
+		return err == nil, err
+	case "disabled", "masked", "masked-runtime", "enabled-runtime":
+		// Runtime-only enablement expires at reboot.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, fmt.Errorf("couldn't verify automatic startup (systemd says %q)", state)
+}
+
+// startBlocked: systemd won't start the unit again, or won't with the
+// computer: its unit file is gone, it's masked, or it's disabled (nothing
+// else starts ABA's unit, so "disabled" means not at the next start of the
+// computer either).
+func startBlocked() error {
+	load, err := systemctl("show", "-p", "LoadState", "--value", Unit)
+	if err == errNoSystemd {
+		return nil
+	}
+	state, _ := systemctl("is-enabled", Unit)
+	return blockedBy(strings.TrimSpace(load), strings.TrimSpace(state))
+}
+
+// blockedBy is startBlocked from what systemd says: the unit's LoadState
+// and its is-enabled state.
+func blockedBy(load, state string) error {
+	switch {
+	case load == "not-found":
+		return fmt.Errorf("its unit file is missing (%s), so systemd can't start it", Unit)
+	case state == "masked" || state == "masked-runtime" || load == "masked":
+		return fmt.Errorf("its unit is masked in systemd (%s), so systemd won't start it", Unit)
+	case state == "disabled":
+		return fmt.Errorf("it is disabled in systemd (%s), so it wouldn't start with the computer", Unit)
+	}
+	return nil
+}
+
+// KillHung ends a service that runs but has stopped responding; systemd
+// starts it again (the unit's Restart=always). (A service frozen whole
+// stops telling systemd it's alive, and systemd's own watchdog ends it
+// first: WatchdogSec.) Only the stop check calls it, at most three times an
+// hour (offwatch.HangRestarts).
+func KillHung() error {
+	_, err := systemctl("kill", "--signal=SIGKILL", Unit)
+	return err
 }

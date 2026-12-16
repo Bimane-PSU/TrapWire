@@ -8,7 +8,11 @@ package procinfo
 
 import (
 	"errors"
+	"sync"
+	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // SysThread is one thread as the kernel lists it.
@@ -27,7 +31,23 @@ type SysThread struct {
 type SysProcess struct {
 	PID, PPID  uint32
 	CreateTime int64
+	Name       string // the kernel's image name ("chrome.exe", "Registry")
 	Threads    []SysThread
+}
+
+// Minimal: one of the kernel's own processes that run no program (Registry,
+// Memory Compression, Secure System): started by the kernel (System, pid 4),
+// with no program file. Their threads wait in the kernel all the time; none
+// of them ever opens a file the way a program does.
+func (p SysProcess) Minimal() bool {
+	if p.PPID != 4 {
+		return false
+	}
+	switch p.Name {
+	case "Registry", "Memory Compression", "MemCompression", "Secure System":
+		return true
+	}
+	return false
 }
 
 // Thread states and wait reasons (KTHREAD_STATE, KWAIT_REASON).
@@ -42,6 +62,8 @@ const (
 	spiSize       = 0x100
 	spiThreads    = 0x04
 	spiCreateTime = 0x20
+	spiImageLen   = 0x38 // ImageName: a UNICODE_STRING (length in bytes, then its buffer at 0x40)
+	spiImageBuf   = 0x40
 	spiPID        = 0x50
 	spiPPID       = 0x58
 	stiSize       = 0x50
@@ -59,30 +81,18 @@ const (
 // threads, in the order the kernel keeps them: a process's first thread
 // first.
 func SystemProcesses(keep func(pid uint32) bool) ([]SysProcess, error) {
-	size := uint32(1 << 20)
-	var buf []byte
-	for i := 0; ; i++ {
-		buf = make([]byte, size)
-		var ret uint32
-		r, _, _ := procNtQuerySystemInformation.Call(systemProcessInfo, uintptr(unsafe.Pointer(&buf[0])), uintptr(size), uintptr(unsafe.Pointer(&ret)))
-		if r == 0 {
-			break
-		}
-		if uint32(r) != statusInfoLenMism || i > 6 {
-			return nil, errors.New("NtQuerySystemInformation failed")
-		}
-		size *= 2
-		if ret > size {
-			size = ret + 64<<10
-		}
+	buf, err := systemProcessInfoBuf()
+	if err != nil {
+		return nil, err
 	}
+	defer infoBufs.Put(&buf)
 	var out []SysProcess
 	for off := 0; off+spiSize <= len(buf); {
 		base := buf[off:]
 		next := le32(base, 0)
 		pid := uint32(le64(base, spiPID))
 		if keep == nil || keep(pid) {
-			p := SysProcess{PID: pid, PPID: uint32(le64(base, spiPPID)), CreateTime: int64(le64(base, spiCreateTime))}
+			p := SysProcess{PID: pid, PPID: uint32(le64(base, spiPPID)), CreateTime: int64(le64(base, spiCreateTime)), Name: imageName(buf, base)}
 			n := int(le32(base, spiThreads))
 			for i := 0; i < n && spiSize+(i+1)*stiSize <= len(base); i++ {
 				t := base[spiSize+i*stiSize:]
@@ -98,6 +108,118 @@ func SystemProcesses(keep func(pid uint32) bool) ([]SysProcess, error) {
 		off += int(next)
 	}
 	return out, nil
+}
+
+// imageName reads a process's ImageName (a UNICODE_STRING whose text the
+// kernel put in the same buffer), or "" when it points anywhere else.
+func imageName(buf, base []byte) string {
+	n := int(*(*uint16)(unsafe.Pointer(&base[spiImageLen])))
+	ptr := uintptr(le64(base, spiImageBuf))
+	start := uintptr(unsafe.Pointer(&buf[0]))
+	if n == 0 || n%2 != 0 || ptr < start || ptr-start+uintptr(n) > uintptr(len(buf)) {
+		return ""
+	}
+	off := int(ptr - start)
+	u := make([]uint16, n/2)
+	for i := range u {
+		u[i] = uint16(buf[off+2*i]) | uint16(buf[off+2*i+1])<<8
+	}
+	return windows.UTF16ToString(u)
+}
+
+// infoBufs keeps the buffers the kernel's lists are read into: a megabyte
+// or more each, asked for several times per bait open (who's paused, who
+// woke, what started it), and with many opens at once the garbage collector
+// was busy making new ones.
+var infoBufs = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
+
+// systemProcessInfoBuf is the kernel's list of processes and threads, as
+// it hands it over, in a buffer from infoBufs (put it back when done).
+func systemProcessInfoBuf() ([]byte, error) {
+	buf := *infoBufs.Get().(*[]byte)
+	for i := 0; ; i++ {
+		var ret uint32
+		r, _, _ := procNtQuerySystemInformation.Call(systemProcessInfo, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unsafe.Pointer(&ret)))
+		if r == 0 {
+			return buf, nil
+		}
+		if uint32(r) != statusInfoLenMism || i > 6 {
+			infoBufs.Put(&buf)
+			return nil, errors.New("NtQuerySystemInformation failed")
+		}
+		size := 2 * len(buf)
+		if int(ret) > size {
+			size = int(ret) + 64<<10
+		}
+		buf = make([]byte, size)
+	}
+}
+
+// Snapshot lists all processes: each one's number, its parent's, its
+// program's file name and when it started, from one call to the kernel.
+// (It was a Toolhelp snapshot plus a handle opened to every process for its
+// start time: a hundred and more system calls each time, ~130 ms apiece
+// with ten stealers being decided at once (B7, test run 3), four of them per
+// decision. Processes ABA can't open now have their start time too.)
+func Snapshot() (map[uint32]Entry, error) {
+	buf, err := systemProcessInfoBuf()
+	if err != nil {
+		return nil, err
+	}
+	defer infoBufs.Put(&buf)
+	out := map[uint32]Entry{}
+	base0 := uintptr(unsafe.Pointer(&buf[0]))
+	for off := 0; off+spiSize <= len(buf); {
+		base := buf[off:]
+		next := le32(base, 0)
+		e := Entry{PID: uint32(le64(base, spiPID)), PPID: uint32(le64(base, spiPPID)), CreateTime: int64(le64(base, spiCreateTime))}
+		// (The name's characters are in buf too: the kernel copies them
+		// there. Taken only from within buf.)
+		if n, at := int(*(*uint16)(unsafe.Pointer(&base[spiImageLen]))), uintptr(le64(base, spiImageBuf)); n > 0 && at >= base0 {
+			if from := int(at - base0); from+n <= len(buf) && n%2 == 0 {
+				e.Exe = windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&buf[from])), n/2))
+			}
+		}
+		if e.PID == 0 {
+			e.Exe = "[System Process]" // (what Toolhelp called it)
+		}
+		out[e.PID] = e
+		if next == 0 {
+			break
+		}
+		off += int(next)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("NtQuerySystemInformation listed no process")
+	}
+	dropClockedBackParents(out, nowFiletime())
+	return out, nil
+}
+
+// dropClockedBackParents forgets the parent of each process that started
+// before the clock was put back (it says it started after now) when that
+// "parent" started after it was: it can't be the real one, whose number it
+// has reused. Start times only say what's older while the clock never went
+// back: the test clone's went back 8 hours after it had started, and csrss
+// and winlogon (their smss long gone) passed for the children of a hidden
+// Edge that got smss's old number, and were frozen with it. (A PC that
+// also runs Linux, or whose clock is set right after it starts, does the
+// same.)
+func dropClockedBackParents(snap map[uint32]Entry, now int64) {
+	for pid, e := range snap {
+		if e.CreateTime <= now || e.PPID == pid {
+			continue
+		}
+		if p, ok := snap[e.PPID]; ok && p.CreateTime != 0 && p.CreateTime <= now {
+			e.PPID = 0
+			snap[pid] = e
+		}
+	}
+}
+
+func nowFiletime() int64 {
+	ft := windows.NsecToFiletime(time.Now().UnixNano())
+	return int64(ft.HighDateTime)<<32 | int64(ft.LowDateTime)
 }
 
 func le32(b []byte, off int) uint32 { return *(*uint32)(unsafe.Pointer(&b[off])) }

@@ -22,9 +22,12 @@ var moving sync.Mutex
 // profilesToMove lists the fake profiles that are to be moved, and why.
 func profilesToMove(cfg *config.Config, st *config.State) map[string]string {
 	out := map[string]string{}
+	if !cfg.Protects(cfg.User.SID) || st.Accounts[cfg.User.SID].Skipped != "" {
+		return out
+	}
 	for id, bs := range st.Baits {
-		if bs.Status == "retired" {
-			continue
+		if bs.Status == "retired" || (bs.Owner != "" && bs.Owner != cfg.User.SID) {
+			continue // (another account has its own profile names below)
 		}
 		spec, ok := baits.SpecByID(cfg, id)
 		if !ok || spec.Inside == nil {
@@ -44,6 +47,9 @@ func profilesToMove(cfg *config.Config, st *config.State) map[string]string {
 // above). It reports whether it moved any (the configuration and the baits
 // were reloaded).
 func (s *server) moveCrowdedProfiles(cfg *config.Config) bool {
+	if !baits.PlacesLoaded() {
+		return false // nothing is moved without the bait places
+	}
 	moving.Lock() // one at a time: the health check, an alert and a held-open bait can all ask
 	defer moving.Unlock()
 	if s.mu.Lock(); s.cfg != nil {
@@ -54,7 +60,8 @@ func (s *server) moveCrowdedProfiles(cfg *config.Config) bool {
 	if err != nil {
 		return false
 	}
-	return s.moveProfiles(profilesToMove(cfg, st))
+	moved := s.moveAccountProfiles(cfg, st)
+	return s.moveProfiles(profilesToMove(cfg, st)) || moved
 }
 
 // moveProfiles plants the fake profiles ids (id -> why) afresh under new
@@ -67,6 +74,9 @@ func (s *server) moveProfiles(ids map[string]string) bool {
 	c2, err := config.LoadConfig()
 	if err != nil {
 		s.log.Printf("moving fake profiles out of the browsers' way: %v", err)
+		return false
+	}
+	if !c2.Protects(c2.User.SID) {
 		return false
 	}
 	if c2.User.Embedded == nil {
@@ -102,7 +112,7 @@ func (s *server) moveProfiles(ids map[string]string) bool {
 			if bs == nil || bs.Status == "retired" || !ok {
 				continue
 			}
-			if err := baits.Remove(bs); err != nil {
+			if err := baits.Remove(bs, c2.User); err != nil {
 				s.log.Printf("moving the fake %s: taking away %s: %v (it stays for now)", bs.Name, old, err)
 			}
 			nb, err := baits.Create(spec, c2.User, g)
@@ -134,5 +144,71 @@ func (s *server) tookProfile(path string, st *config.State) bool {
 		return false
 	}
 	spec, ok := baits.SpecByID(cfg, id)
-	return ok && spec.Inside != nil && (baits.Adopted(spec, cfg.User) || baits.TakenOver(spec, cfg.User))
+	u := st.OwnerOf(st.Baits[id], cfg.User)
+	return ok && spec.Inside != nil && (baits.Adopted(spec, u) || baits.TakenOver(spec, u))
+}
+
+// A secondary account keeps its profile names in BaitOwners. Plant the
+// replacement first. If either step fails, keep the original on record.
+func (s *server) moveAccountProfiles(cfg *config.Config, snapshot *config.State) bool {
+	var ids []string
+	for key, b := range snapshot.Baits {
+		if b == nil || b.Status == "retired" || key != config.AccountBaitID(b.Owner, b.ID) || !cfg.Protects(b.Owner) || snapshot.Accounts[b.Owner].Skipped != "" {
+			continue
+		}
+		spec, ok := baits.SpecByID(cfg, key)
+		u := snapshot.OwnerOf(b, cfg.User)
+		if !ok || spec.Inside == nil || u.Profile == "" {
+			continue
+		}
+		if baits.Adopted(spec, u) || baits.TakenOver(spec, u) || baits.Crowded(spec, u) {
+			ids = append(ids, key)
+		}
+	}
+	if len(ids) == 0 {
+		return false
+	}
+	s.guard(nil)
+	for _, key := range ids {
+		err := config.UpdateState(func(st *config.State) error {
+			b := st.Baits[key]
+			if b == nil || b.Status == "retired" || b.Owner != snapshot.Baits[key].Owner || !b.CreatedAt.Equal(snapshot.Baits[key].CreatedAt) {
+				return errStale
+			}
+			u := st.OwnerOf(b, cfg.User)
+			spec, ok := baits.SpecByID(cfg, key)
+			if !ok || spec.Inside == nil || u.Profile == "" || b.Owner != u.SID {
+				return errStale
+			}
+			folder := baits.FreeProfile(spec, u)
+			if folder == "" || strings.EqualFold(folder, baits.ProfileFolder(u, b.ID)) {
+				return errStale
+			}
+			if u.Embedded == nil {
+				u.Embedded = map[string]string{}
+			}
+			u.Embedded[b.ID] = folder
+			next, err := baits.Create(spec, u, baits.GenFromPersona(st.Accounts[u.SID].Persona))
+			if err != nil {
+				if next != nil {
+					baits.Discard(next, u)
+				}
+				return err
+			}
+			if err := baits.Remove(b, u); err != nil {
+				baits.Discard(next, u)
+				return err
+			}
+			st.Baits[key] = next
+			st.RecordOwner(u)
+			return nil
+		})
+		if err != nil && err != errStale {
+			s.log.Printf("moving a secondary account profile: %v", err)
+		}
+	}
+	if err := s.reload(); err != nil {
+		s.log.Printf("reloading moved account profiles: %v", err)
+	}
+	return true
 }

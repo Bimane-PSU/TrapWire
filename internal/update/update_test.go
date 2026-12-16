@@ -33,16 +33,17 @@ func TestNewer(t *testing.T) {
 func TestLookup(t *testing.T) {
 	sums := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF  aba_v1.0.0_windows_amd64.exe\n" +
 		"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  aba_v1.0.0_windows_arm64.exe\n"
-	h, err := lookup([]byte(sums), "aba_v1.0.0_windows_amd64.exe")
-	if err != nil || h != strings.ToLower("0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF") {
-		t.Fatalf("lookup = %q, %v", h, err)
+	entries, err := parseSums([]byte(sums))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := lookup([]byte(sums), "aba_v1.0.0_windows_386.exe"); err == nil {
-		t.Fatal("expected a missing asset to be an error")
+	if h := entries["aba_v1.0.0_windows_amd64.exe"]; h != strings.ToLower("0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF") {
+		t.Fatalf("lookup = %q", h)
 	}
-	// a name that's only a suffix of a listed file must not match
-	if _, err := lookup([]byte(sums), "windows_amd64.exe"); err == nil {
-		t.Fatal("suffix matched")
+	for _, name := range []string{"aba_v1.0.0_windows_386.exe", "windows_amd64.exe"} {
+		if _, ok := entries[name]; ok {
+			t.Fatalf("unexpected match for %q", name)
+		}
 	}
 }
 
@@ -75,27 +76,5 @@ func TestBuiltInKeyIsValid(t *testing.T) {
 	b, err := base64.StdEncoding.DecodeString(PublicKey)
 	if err != nil || len(b) != ed25519.PublicKeySize {
 		t.Fatalf("built-in release key is not a valid ed25519 public key")
-	}
-}
-
-func TestUntrustedHostsRefused(t *testing.T) {
-	for _, u := range []string{"http://github.com/x", "https://evil.example/x", "https://github.com.evil.example/x", "file:///C:/x.exe"} {
-		if _, err := get(t.Context(), u, 10); err == nil || !strings.Contains(err.Error(), "refusing") {
-			t.Errorf("get(%q) not refused: %v", u, err)
-		}
-	}
-}
-
-func TestDownloadRefusesUnsigned(t *testing.T) {
-	r := &Release{Tag: "v9.9.9", Assets: []Asset{
-		{Name: AssetName("v9.9.9"), URL: "https://github.com/x"},
-		{Name: "SHA256SUMS.txt", URL: "https://github.com/y"},
-	}}
-	if _, err := Download(t.Context(), r, t.TempDir()); err == nil || !strings.Contains(err.Error(), "not signed") {
-		t.Fatalf("unsigned release not refused: %v", err)
-	}
-	r.Prerelease = true
-	if _, err := Download(t.Context(), r, t.TempDir()); err == nil {
-		t.Fatal("pre-release not refused")
 	}
 }

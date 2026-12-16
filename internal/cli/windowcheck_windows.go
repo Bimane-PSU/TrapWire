@@ -2,13 +2,17 @@ package cli
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"strconv"
 
 	"github.com/spf13/cobra"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
 	"github.com/vulnix0x4/a-better-antivirus/internal/session"
 )
+
+func init() { systemCommands = windowCheckCmds() }
 
 // windowCheckCmds: `aba window-check <pid>...`, which the service runs in
 // the person's session (as SYSTEM, see session.StartSystem) to find out
@@ -35,6 +39,29 @@ func windowCheckCmds() []*cobra.Command {
 				out["visible"], out["windows"] = n > 0, n
 			}
 			return json.NewEncoder(os.Stdout).Encode(out)
+		},
+	}, {
+		// Read-only queries from the service over the helper's private
+		// pipes. EOF on service exit ends the helper as well.
+		Use:    "desktop-check",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
+			for {
+				var q struct {
+					PID     uint32
+					Created int64
+				}
+				if err := in.Decode(&q); err == io.EOF {
+					return nil
+				} else if err != nil {
+					return err
+				}
+				if err := out.Encode(procinfo.ThreadDesktop(q.PID, q.Created)); err != nil {
+					return err
+				}
+			}
 		},
 	}}
 }

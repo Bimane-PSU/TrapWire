@@ -63,6 +63,14 @@ type Subscription struct {
 // resumes right after it (events that happened while we were stopped are
 // replayed); otherwise only future events are delivered.
 func Subscribe(channel, query, bookmarkXML string) (*Subscription, error) {
+	ch, err := windows.UTF16PtrFromString(channel)
+	if err != nil {
+		return nil, err
+	}
+	q, err := windows.UTF16PtrFromString(query)
+	if err != nil {
+		return nil, err
+	}
 	signal, err := windows.CreateEvent(nil, 1, 1, nil)
 	if err != nil {
 		return nil, err
@@ -84,8 +92,6 @@ func Subscribe(channel, query, bookmarkXML string) (*Subscription, error) {
 	}
 	s.bookmark = handle(bm)
 
-	ch, _ := windows.UTF16PtrFromString(channel)
-	q, _ := windows.UTF16PtrFromString(query)
 	flags, bmUse := uintptr(evtSubscribeToFutureEvents), uintptr(0)
 	if bookmarkXML != "" {
 		flags, bmUse = evtSubscribeStartAfterBookmark, bm
@@ -115,14 +121,24 @@ func (s *Subscription) Close() {
 // Run delivers each event's XML to fn until ctx is done. After fn returns the
 // bookmark advances past that event.
 func (s *Subscription) Run(ctx context.Context, fn func(xml string)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(stop)
-	go func() {
-		<-ctx.Done()
+	signaled := make(chan struct{})
+	cancel := context.AfterFunc(ctx, func() {
 		windows.SetEvent(stop)
+		close(signaled)
+	})
+	defer func() {
+		// Don't signal a handle Windows may already have reused.
+		if !cancel() {
+			<-signaled
+		}
 	}()
 	events := make([]handle, 64)
 	for {
@@ -130,10 +146,18 @@ func (s *Subscription) Run(ctx context.Context, fn func(xml string)) error {
 		if err != nil {
 			return err
 		}
-		if ev == windows.WAIT_OBJECT_0+1 {
+		if ev == windows.WAIT_OBJECT_0+1 || ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// Reset before draining, so a new arrival after the last EvtNext
+		// keeps the signal set for the next wait.
+		if err := windows.ResetEvent(s.signal); err != nil {
+			return err
+		}
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			var n uint32
 			r, _, e := procEvtNext.Call(uintptr(s.sub), uintptr(len(events)), uintptr(unsafe.Pointer(&events[0])), 0, 0, uintptr(unsafe.Pointer(&n)))
 			if r == 0 {
@@ -146,24 +170,50 @@ func (s *Subscription) Run(ctx context.Context, fn func(xml string)) error {
 				}
 				return fmt.Errorf("EvtNext: %w", e)
 			}
-			for i := uint32(0); i < n; i++ {
-				x, err := render(events[i], evtRenderEventXML)
-				if err == nil {
-					fn(x)
-				}
-				procEvtUpdateBookmark.Call(uintptr(s.bookmark), uintptr(events[i]))
-				evtClose(events[i])
-			}
-			if n > 0 {
-				if x, err := render(s.bookmark, evtRenderBookmark); err == nil {
-					s.mu.Lock()
-					s.lastBM = x
-					s.mu.Unlock()
-				}
+			if err := s.deliver(ctx, events[:n], fn); err != nil {
+				return err
 			}
 		}
-		windows.ResetEvent(s.signal)
 	}
+}
+
+func (s *Subscription) deliver(ctx context.Context, events []handle, fn func(string)) (err error) {
+	var advanced bool
+	defer func() {
+		for _, h := range events {
+			evtClose(h)
+		}
+		// Keep the completed prefix even when a later event failed.
+		if advanced {
+			x, e := render(s.bookmark, evtRenderBookmark)
+			if e != nil {
+				err = errors.Join(err, e)
+				return
+			}
+			s.mu.Lock()
+			s.lastBM = x
+			s.mu.Unlock()
+		}
+	}()
+	for _, h := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		x, err := render(h, evtRenderEventXML)
+		if err != nil {
+			return err
+		}
+		fn(x)
+		// The callback may have returned because its send was cancelled.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r, _, e := procEvtUpdateBookmark.Call(uintptr(s.bookmark), uintptr(h)); r == 0 {
+			return fmt.Errorf("EvtUpdateBookmark: %w", e)
+		}
+		advanced = true
+	}
+	return nil
 }
 
 // BookmarkXML returns the current position, to persist and pass to Subscribe later.
@@ -303,5 +353,43 @@ func parseNum(s string) uint64 {
 	return v
 }
 
-// BaitQuery is the XPath subscription filter for bait access events.
-const BaitQuery = "*[System[EventID=4663]]"
+const BaitQuery = "*[System[(EventID=4663 or EventID=4657)]]"
+
+var procEvtQuery = wevtapi.NewProc("EvtQuery")
+
+// Count is how many events of channel match query (an XPath query) now,
+// stopping at max.
+func Count(channel, query string, max int) (int, error) {
+	ch, err := windows.UTF16PtrFromString(channel)
+	if err != nil {
+		return 0, err
+	}
+	q, err := windows.UTF16PtrFromString(query)
+	if err != nil {
+		return 0, err
+	}
+	const evtQueryChannelPath = 1
+	h, _, e := procEvtQuery.Call(0, uintptr(unsafe.Pointer(ch)), uintptr(unsafe.Pointer(q)), evtQueryChannelPath)
+	if h == 0 {
+		return 0, e
+	}
+	defer evtClose(handle(h))
+	n := 0
+	events := make([]handle, 16)
+	for n < max {
+		var got uint32
+		r, _, e := procEvtNext.Call(h, uintptr(min(len(events), max-n)), uintptr(unsafe.Pointer(&events[0])), 1000, 0, uintptr(unsafe.Pointer(&got)))
+		if r == 0 {
+			var errno windows.Errno
+			if errors.As(e, &errno) && errno == errorNoMoreItems {
+				break
+			}
+			return n, e
+		}
+		for i := 0; i < int(got); i++ {
+			evtClose(events[i])
+		}
+		n += int(got)
+	}
+	return n, nil
+}

@@ -3,6 +3,7 @@ package install
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,40 +15,23 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/baits"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
+	"github.com/vulnix0x4/a-better-antivirus/internal/people"
 	"github.com/vulnix0x4/a-better-antivirus/internal/procinfo"
+	"github.com/vulnix0x4/a-better-antivirus/internal/sysenv"
 	"github.com/vulnix0x4/a-better-antivirus/internal/winsec"
 )
 
-// CurrentUser resolves the user being protected (whoever ran the installer).
-func CurrentUser() (config.UserInfo, error) {
-	sid, name, err := winsec.CurrentUserSID()
-	if err != nil {
-		return config.UserInfo{}, err
-	}
-	kf := func(id *windows.KNOWNFOLDERID) string {
-		p, _ := windows.KnownFolderPath(id, 0)
-		return p
-	}
-	u := config.UserInfo{
-		SID: sid, Name: name,
-		Profile:        kf(windows.FOLDERID_Profile),
-		Desktop:        kf(windows.FOLDERID_Desktop),
-		Documents:      kf(windows.FOLDERID_Documents),
-		Downloads:      kf(windows.FOLDERID_Downloads),
-		LocalAppData:   kf(windows.FOLDERID_LocalAppData),
-		RoamingAppData: kf(windows.FOLDERID_RoamingAppData),
-	}
-	if u.Profile == "" {
-		return u, errors.New("could not resolve your user profile folder")
-	}
-	return u, nil
-}
+// CurrentUser is the person being protected: the person at this computer,
+// not an administrator whose password was typed for them (see package
+// people).
+func CurrentUser() (config.UserInfo, error) { return people.Current() }
 
-// cleanupSteps run right after the first check: clearing away what earlier
+// removeOldVersions run right after the first check: clearing away what earlier
 // generations of ABA left behind.
-func cleanupSteps() []Step {
+func removeOldVersions() []Step {
 	return []Step{{Name: "Cleaning up older versions", Soft: true, Run: migrateLegacy}}
 }
 
@@ -76,7 +60,7 @@ func detectionSteps() []Step {
 // restoreSteps undo detectionSteps on uninstall, and take the flight
 // recorder's audit rules off the folders of your real data.
 func restoreSteps() []Step {
-	return []Step{{Name: "Restoring Windows audit settings", Soft: true, Run: func() (string, error) {
+	steps := []Step{{Name: "Restoring Windows audit settings", Soft: true, Run: func() (string, error) {
 		st, err := config.LoadState()
 		if err != nil || st.AuditOriginal == nil {
 			return "left as is", nil
@@ -87,18 +71,63 @@ func restoreSteps() []Step {
 		if err != nil {
 			return "", err
 		}
-		return ClearRecorderRules(st.RecorderDirs)
+		return ClearRecorderRules(st)
 	}}}
+	steps = append(steps, Step{Name: "Removing the Discord watch's audit rules", Soft: true, Run: func() (string, error) {
+		st, err := config.LoadState()
+		if err != nil {
+			return "", err
+		}
+		return ClearClientRules(st)
+	}})
+	return steps
+}
+
+// ClearClientRules takes ABA's audit rule off the Discord modules folders it
+// put one on (only that rule: see winsec.ClearClientAudit), each as its own
+// person's folder (see baits.HoldDir).
+func ClearClientRules(st *config.State) (string, error) {
+	people := []config.UserInfo{}
+	if cfg, err := config.LoadConfig(); err == nil {
+		people = append(people, cfg.User)
+	}
+	for _, u := range st.BaitOwners {
+		people = append(people, u)
+	}
+	n, failed := 0, 0
+	var first error
+	for _, d := range st.ClientDirs {
+		if err := baits.OnHeldDir(baits.DirOwner(d, people), d.Path, winsec.ClearClientAudit); err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				continue // gone with its Discord version
+			}
+			failed++
+			if first == nil {
+				first = fmt.Errorf("%s: %w", d.Path, err)
+			}
+			continue
+		}
+		n++
+	}
+	if first != nil {
+		return fmt.Sprintf("%d folder(s) done, %d not", n, failed), first
+	}
+	return fmt.Sprintf("%d folder(s)", n), nil
 }
 
 // ClearRecorderRules takes the flight recorder's audit rule off dirs (and
 // only that rule: see winsec.ClearRecorderAudit).
-func ClearRecorderRules(dirs []string) (string, error) {
+func ClearRecorderRules(st *config.State) (string, error) {
 	n, failed := 0, 0
 	var first error
-	for _, d := range dirs {
-		if err := winsec.ClearRecorderAudit(d); err != nil {
-			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+	var u config.UserInfo // whose folders these are (see baits.HoldDir)
+	if cfg, err := config.LoadConfig(); err == nil {
+		u = cfg.User
+	}
+	for _, d := range st.RecorderDirs {
+		owner := st.RecorderOwner(d, u)
+		if err := baits.OnHeldDir(owner, d, winsec.ClearRecorderAudit); err != nil {
+			if baits.RecorderDirGone(owner, d, err) {
 				continue
 			}
 			failed++
@@ -117,44 +146,194 @@ func ClearRecorderRules(dirs []string) (string, error) {
 
 // deleteProgramFiles removes the install folder on uninstall, including the
 // program that's doing the uninstalling.
+//
+// Every ABA program still running from the folder is ended first, old copies
+// an update renamed (aba.exe.old-<n>) included: one left running keeps its
+// file, and with it the folder (test run 3, B16). Spared: this program, the
+// programs that started it (a terminal's aba.exe that asked for
+// administrator rights waits for this one) and the app that asked for this
+// uninstall (see SpareCallingApp). Then everything that can be deleted is;
+// what's still in use is renamed to a name of its own (see leftoverName) and
+// deleted by a helper once it's free, or at the next restart.
 func deleteProgramFiles() (string, error) {
+	dir := paths.InstallDir()
 	self, _ := os.Executable()
-	if paths.Under(self, paths.InstallDir()) {
-		// Can't delete ourselves while running: let cmd do it after we exit.
-		return "finishes after this window closes", deleteDirAfterExit(paths.InstallDir())
+	selfIn := paths.Under(self, dir)
+	if n := stopProgramsIn(dir); n > 0 {
+		time.Sleep(300 * time.Millisecond) // (their files close as they go)
 	}
-	// Close leftover ABA processes (e.g. an alert popup nobody clicked).
-	if snap, err := procinfo.Snapshot(); err == nil {
-		for pid := range snap {
-			if img, err := procinfo.ImagePath(pid); err == nil && paths.Under(img, paths.InstallDir()) && pid != uint32(os.Getpid()) {
-				procinfo.Kill(pid)
-			}
-		}
-		time.Sleep(500 * time.Millisecond)
+	left, dirs, stuck := clearDir(dir, time.Now())
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return "", nil
 	}
-	if err := os.RemoveAll(paths.InstallDir()); err != nil {
-		// Something still holds a file: delete what's left at next reboot.
-		// Register children before their folders so the folders are empty by then.
-		var left []string
-		filepath.Walk(paths.InstallDir(), func(p string, _ os.FileInfo, _ error) error {
-			left = append(left, p)
-			return nil
-		})
-		for i := len(left) - 1; i >= 0; i-- {
-			scheduleDelete(left[i])
-		}
-		return "some files were in use; they'll be deleted at the next restart", nil
+	// If the helper doesn't get to it: at the next restart. By the names of
+	// their own only, never a name a new install would use; a folder goes
+	// only if it's empty by then.
+	for _, p := range left {
+		deleteAtRestart(p)
 	}
-	return "", nil
+	for _, d := range dirs {
+		deleteAtRestart(d)
+	}
+	var note string
+	switch {
+	case len(left) == 0:
+	case finishAfterExit(dir, left, dirs) != nil:
+		note = "some files were in use; they'll be deleted at the next restart"
+	case selfIn:
+		note = "finishes after this window closes"
+	default:
+		note = "some files were in use; they'll be deleted once they're closed, or at the next restart"
+	}
+	if len(stuck) > 0 {
+		return note, fmt.Errorf("left in place (in use): %s", strings.Join(stuck, ", "))
+	}
+	return note, nil
 }
 
-// deleteDirAfterExit removes dir once nothing in it is running any more. A
-// program can't delete its own file, so a hidden cmd.exe does it: it tries
-// about once a second for a quarter of an hour (the window may be waiting on
-// "Press Enter to close") and stops as soon as the folder is gone.
-func deleteDirAfterExit(dir string) error {
-	if strings.ContainsAny(dir, `"%&|<>^`) {
-		return fmt.Errorf("not deleting %s: unexpected characters in the path", dir)
+// stopProgramsIn ends the processes running a program from dir (see
+// deleteProgramFiles for which are spared) and waits a moment for them to
+// go. It says how many it ended.
+//
+// It's safe against process IDs being reused: what's checked (the program's
+// path, the start time the snapshot saw) is read through a handle to the
+// process, and the same handle ends it. A process ID isn't given to another
+// process while a handle to it is open.
+func stopProgramsIn(dir string) int {
+	snap, err := procinfo.Snapshot()
+	if err != nil {
+		return 0
+	}
+	own := uint32(os.Getpid())
+	spare := map[uint32]bool{own: true}
+	for _, pid := range ancestors(snap, own) {
+		spare[pid] = true
+	}
+	if sparedApp != 0 {
+		spare[sparedApp] = true
+	}
+	var ended []windows.Handle
+	for pid, e := range snap {
+		if spare[pid] || pid == 0 || pid == 4 {
+			continue
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+		if err != nil {
+			continue
+		}
+		img, ok := imageOf(h)
+		if !ok || !paths.Under(img, dir) || startOf(h) != e.CreateTime || windows.TerminateProcess(h, 1) != nil {
+			windows.CloseHandle(h)
+			continue
+		}
+		ended = append(ended, h)
+	}
+	for _, h := range ended {
+		windows.WaitForSingleObject(h, 3000)
+		windows.CloseHandle(h)
+	}
+	return len(ended)
+}
+
+// ancestors are the processes that started pid, its parent first, as far as
+// the snapshot tells (a parent always started before its child: an earlier
+// process given the same ID since isn't one).
+func ancestors(snap map[uint32]procinfo.Entry, pid uint32) []uint32 {
+	var out []uint32
+	seen := map[uint32]bool{pid: true}
+	cur, ok := snap[pid]
+	for i := 0; ok && i < 64; i++ {
+		p, found := snap[cur.PPID]
+		if !found || seen[p.PID] || p.CreateTime == 0 || cur.CreateTime == 0 || p.CreateTime > cur.CreateTime {
+			break
+		}
+		seen[p.PID] = true
+		out = append(out, p.PID)
+		cur = p
+	}
+	return out
+}
+
+// imageOf is the program process h runs (its path), read through h.
+func imageOf(h windows.Handle) (string, bool) {
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n := uint32(len(buf))
+	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
+		return "", false
+	}
+	return windows.UTF16ToString(buf[:n]), true
+}
+
+// startOf is when process h started (procinfo.CreateTime's form), 0 if it
+// can't be told.
+func startOf(h windows.Handle) int64 {
+	var c, e, k, u windows.Filetime
+	if windows.GetProcessTimes(h, &c, &e, &k, &u) != nil {
+		return 0
+	}
+	return int64(c.HighDateTime)<<32 | int64(c.LowDateTime)
+}
+
+// clearDir deletes what's in dir, and dir. A file still in use is renamed to
+// a name of its own (leftoverName): whatever deletes it later deletes that
+// name and can't hit a file a new install puts in the folder. It returns
+// those files (left), the folders still there, deepest first and dir last,
+// and the files that couldn't even be renamed (stuck: left as they are).
+// Links and junctions inside are deleted, never followed.
+func clearDir(dir string, now time.Time) (left, dirs, stuck []string) {
+	var all []string // each folder before what's in it
+	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil && d != nil && d.IsDir() {
+			return fs.SkipDir // (a folder it couldn't list: listed already)
+		}
+		all = append(all, p)
+		return nil
+	})
+	for i := len(all) - 1; i >= 0; i-- {
+		p := all[i]
+		fi, err := os.Lstat(p)
+		if err != nil {
+			continue // gone already
+		}
+		if fi.IsDir() {
+			if os.Remove(p) != nil { // (only an empty folder)
+				dirs = append(dirs, p)
+			}
+			continue
+		}
+		if os.Remove(p) == nil {
+			continue
+		}
+		to := leftoverName(p, now)
+		if to == p {
+			left = append(left, p)
+			continue
+		}
+		renamed := false
+		for try := 0; try < 3 && !renamed; try++ {
+			if try > 0 {
+				time.Sleep(200 * time.Millisecond) // (a scanner having a look, say)
+			}
+			renamed = os.Rename(p, to) == nil
+		}
+		switch {
+		case !renamed:
+			stuck = append(stuck, p)
+		case os.Remove(to) != nil:
+			left = append(left, to)
+		}
+	}
+	return left, dirs, stuck
+}
+
+// finishAfterExit starts the helper that deletes files (the leftovers of
+// clearDir) once nothing has them open any more, then the folders in dirs
+// left empty (see afterExitCmdLine). A program can't delete its own file, so
+// a hidden cmd.exe does it after this one exits.
+func finishAfterExit(dir string, files, dirs []string) error {
+	line, err := afterExitCmdLine(dir, paths.CLIExe, files, dirs)
+	if err != nil {
+		return err
 	}
 	sys, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -162,15 +341,66 @@ func deleteDirAfterExit(dir string) error {
 	}
 	cmd := exec.Command(filepath.Join(sys, "cmd.exe"))
 	// cmd.exe has its own quoting rules, so the command line is given as is:
-	// Go's usual escaping (\") would hand rmdir a path it can't find.
+	// Go's usual escaping (\") would hand del a path it can't find.
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_NO_WINDOW,
-		CmdLine: `cmd.exe /d /c "for /l %i in (1,1,900) do @(ping -n 2 127.0.0.1 >nul & rmdir /s /q "` + dir +
-			`" 2>nul & if not exist "` + dir + `" exit)"`,
+		CmdLine:       line,
 	}
 	cmd.Dir = sys // not the folder being deleted
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	cmd.Process.Release()
+	return nil
+}
+
+// stopPendingDeletes ends the helpers an earlier uninstall left deleting dir
+// (this version's or an older one's: see isPendingDelete), before a new
+// install puts its files there. It says how many it ended.
+func stopPendingDeletes(dir string) int {
+	snap, err := procinfo.Snapshot()
+	if err != nil {
+		return 0
+	}
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		return 0
+	}
+	cmdExe := filepath.Join(sys, "cmd.exe")
+	var ended []windows.Handle
+	for pid, e := range snap {
+		if !strings.EqualFold(e.Exe, "cmd.exe") {
+			continue
+		}
+		// The handle keeps the process ID this process's while it's checked
+		// and ended (see stopProgramsIn).
+		h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+		if err != nil {
+			continue
+		}
+		img, ok := imageOf(h)
+		line, err := procinfo.CommandLine(pid)
+		if !ok || !paths.Same(img, cmdExe) || err != nil || !isPendingDelete(line, dir) || windows.TerminateProcess(h, 1) != nil {
+			windows.CloseHandle(h)
+			continue
+		}
+		ended = append(ended, h)
+	}
+	for _, h := range ended {
+		windows.WaitForSingleObject(h, 3000)
+		windows.CloseHandle(h)
+	}
+	return len(ended)
+}
+
+// deleteAtRestart has Windows delete p when the PC next starts (a folder:
+// if it's empty by then).
+func deleteAtRestart(p string) {
+	from, err := windows.UTF16PtrFromString(p)
+	if err == nil {
+		windows.MoveFileEx(from, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+	}
 }
 
 // scheduleDelete deletes p now, or at the next restart if it's still in use.
@@ -178,12 +408,17 @@ func scheduleDelete(p string) {
 	if os.Remove(p) == nil {
 		return
 	}
-	from, _ := windows.UTF16PtrFromString(p)
-	windows.MoveFileEx(from, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+	deleteAtRestart(p)
 }
 
 func migrateLegacy() (string, error) {
-	var did []string
+	var notes, did []string
+	// An uninstall shortly before may still be deleting the program folder
+	// (see finishAfterExit; older versions' helper deleted everything in it,
+	// a new install's files too: test run 3, B16). Before any file goes in.
+	if stopPendingDeletes(paths.InstallDir()) > 0 {
+		notes = append(notes, "stopped the clean-up of an earlier uninstall")
+	}
 	for _, tn := range []string{`\Honeypot\Responder`, `\Honeypot\Notify`} {
 		cmd := exec.Command("schtasks.exe", "/Delete", "/TN", tn, "/F")
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -192,16 +427,19 @@ func migrateLegacy() (string, error) {
 		}
 	}
 	exec.Command("schtasks.exe", "/Delete", "/TN", `\Honeypot`, "/F").Run()
-	legacy := filepath.Join(os.Getenv("ProgramFiles"), "Honeypot")
+	legacy := filepath.Join(sysenv.Machine().Defaults().ProgramFiles, "Honeypot")
 	if _, err := os.Stat(legacy); err == nil {
 		if err := os.RemoveAll(legacy); err == nil {
 			did = append(did, legacy)
 		}
 	}
-	if len(did) == 0 {
+	if len(did) > 0 {
+		notes = append(notes, "removed "+strings.Join(did, ", ")+" (its baits are adopted)")
+	}
+	if len(notes) == 0 {
 		return "nothing to clean up", nil
 	}
-	return "removed " + strings.Join(did, ", ") + " (its baits are adopted)", nil
+	return strings.Join(notes, "; "), nil
 }
 
 // ---- PATH ----
@@ -267,3 +505,13 @@ func broadcastEnvChange() {
 // the screen has to allow for it to protect (on macOS, Full Disk Access).
 // Nothing on Windows.
 func permissionSteps() []Step { return nil }
+
+// labelSteps: no security policy here that cares about the program's label.
+func labelSteps() []Step { return nil }
+
+// LabelProgramFiles runs after an update put new program files in place:
+// nothing to label here.
+func LabelProgramFiles() (string, error) { return "", nil }
+
+// tidyAfterData: the data folder has nothing around it of ABA's to remove.
+func tidyAfterData() {}

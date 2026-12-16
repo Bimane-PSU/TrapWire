@@ -13,6 +13,19 @@ import (
 const sample4663 = `<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>4663</EventID><Version>1</Version><Level>0</Level><Task>12800</Task><Opcode>0</Opcode><Keywords>0x8020000000000000</Keywords><TimeCreated SystemTime='2026-11-16T22:12:53.5145880Z'/><EventRecordID>482913</EventRecordID><Correlation/><Execution ProcessID='4' ThreadID='9480'/><Channel>Security</Channel><Computer>DESKTOP-7Q2M1</Computer><Security/></System><EventData><Data Name='SubjectUserSid'>S-1-5-21-1-2-3-1001</Data><Data Name='SubjectUserName'>bob</Data><Data Name='SubjectDomainName'>DESKTOP-7Q2M1</Data><Data Name='SubjectLogonId'>0x3c8a1</Data><Data Name='ObjectServer'>Security</Data><Data Name='ObjectType'>File</Data><Data Name='ObjectName'>C:\Users\bob\Desktop\passwords.txt</Data><Data Name='HandleId'>0x1f84</Data><Data Name='AccessList'>%%4416
 				</Data><Data Name='AccessMask'>0x1</Data><Data Name='ProcessId'>0x9eb8</Data><Data Name='ProcessName'>C:\Program Files (x86)\Microsoft\Copilot\Application\copilotapp.exe</Data><Data Name='ResourceAttributes'>S:AI</Data></EventData></Event>`
 
+func TestCancelledSubscription(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := &Subscription{lastBM: "saved"}
+	fn := func(string) { t.Fatal("delivered after cancellation") }
+	if err := s.Run(ctx, fn); err != context.Canceled {
+		t.Fatalf("Run: %v", err)
+	}
+	if err := s.deliver(ctx, []handle{0, 0}, fn); err != context.Canceled || s.BookmarkXML() != "saved" {
+		t.Fatalf("cancelled batch: %v, bookmark %q", err, s.BookmarkXML())
+	}
+}
+
 func TestParse4663(t *testing.T) {
 	e, err := Parse(sample4663)
 	if err != nil {

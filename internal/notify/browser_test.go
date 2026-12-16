@@ -82,3 +82,10 @@ func TestPopupForAFrozenBrowser(t *testing.T) {
 		t.Fatalf("gone:\n%s", text)
 	}
 }
+
+func TestPopupIsolationAdvice(t *testing.T) {
+	text := isolationAdvice()
+	if strings.Contains(text, "aba release") || !strings.Contains(text, "aba reconnect") || !strings.Contains(text, "Home") {
+		t.Fatal(text)
+	}
+}

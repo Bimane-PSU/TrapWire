@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 	"github.com/vulnix0x4/a-better-antivirus/internal/winsec"
 )
@@ -204,13 +205,41 @@ func Start() error {
 	if st, _ := Status(); st == Running {
 		return nil
 	}
-	if err := s.Start(); err != nil {
+	someoneStarted := func() bool { st, _ := Status(); return st == Running || st == Starting }
+	if err := startPatiently(func() error { return s.Start() }, someoneStarted, 60, time.Sleep); err != nil {
 		return err
 	}
-	return waitFor(svc.Running, 20*time.Second)
+	err = waitFor(svc.Running, StartWait)
+	if err != nil {
+		if st, _ := Status(); st == Starting {
+			return ErrStillStarting
+		}
+	}
+	return err
 }
 
-func Stop() error {
+// startPatiently starts the service, waiting out the moment after a stop
+// when Windows says it stopped but its program hasn't ended yet: until it
+// has, a start gets "An instance of the service is already running". (An
+// update from v0.12.3 rolled back on that in the test.) It tries up to tries
+// times, 250 ms apart; a service someone else started meanwhile is fine.
+func startPatiently(start func() error, someoneStarted func() bool, tries int, sleep func(time.Duration)) error {
+	for i := 1; ; i++ {
+		err := start()
+		if err == nil || !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+			return err
+		}
+		if someoneStarted() {
+			return nil
+		}
+		if i >= tries {
+			return err
+		}
+		sleep(250 * time.Millisecond)
+	}
+}
+
+func stop() error {
 	m, s, err := open()
 	if err != nil {
 		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
@@ -223,14 +252,80 @@ func Stop() error {
 	if st, _ := Status(); st == Stopped || st == NotInstalled {
 		return nil
 	}
-	if _, err := s.Control(svc.Stop); err != nil {
+	var pid uint32
+	stop := func() error {
+		if q, err := s.Query(); err == nil {
+			pid = q.ProcessId
+		}
+		_, err := s.Control(svc.Stop)
 		return err
 	}
-	return waitFor(svc.Stopped, 30*time.Second)
+	state := func() State { st, _ := Status(); return st }
+	// (As long as a start may take: Setup's or an uninstall's stop of a
+	// service still starting on a slow PC waits for it, not fails.)
+	if err := stopPatiently(stop, state, int(StartWait/(250*time.Millisecond)), time.Sleep); err != nil {
+		return err
+	}
+	if err := waitFor(svc.Stopped, 30*time.Second); err != nil {
+		return err
+	}
+	// Stopped is said a moment before the program ends; whoever stops it to
+	// replace it or start it again wants it gone.
+	return waitGone(pid, 15*time.Second)
+}
+
+// stopPatiently sends stop until Windows takes it. A service that is still
+// starting (just installed, or restarted a moment ago) can't take a stop
+// yet: Windows answers "the requested control is not valid" (or "cannot
+// accept control" while it is already stopping), so the stop is tried
+// again every 250 ms, up to tries times. If it ends meanwhile, that's done.
+func stopPatiently(stop func() error, state func() State, tries int, sleep func(time.Duration)) error {
+	for i := 1; ; i++ {
+		err := stop()
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, windows.ERROR_INVALID_SERVICE_CONTROL) && !errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+			return err
+		}
+		if st := state(); st == Stopped || st == NotInstalled {
+			return nil
+		}
+		if i >= tries {
+			return err
+		}
+		sleep(250 * time.Millisecond)
+	}
+}
+
+// waitGone waits until process pid has ended, for at most d.
+func waitGone(pid uint32, d time.Duration) error {
+	if pid == 0 {
+		return nil // no process reported by the service manager
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+		return nil // gone already
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	result, err := windows.WaitForSingleObject(h, uint32(d/time.Millisecond))
+	if err != nil {
+		return err
+	}
+	if result != windows.WAIT_OBJECT_0 {
+		return fmt.Errorf("service process %d didn't exit within %v", pid, d)
+	}
+	return nil
 }
 
 func Delete() error {
-	Stop()
+	expectStop(config.StopByABA)
+	if err := Stop(); err != nil {
+		return err
+	}
 	m, s, err := open()
 	if err != nil {
 		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
@@ -246,9 +341,17 @@ func Delete() error {
 // How each Signal travels to the service: as a service control code. (Custom
 // codes are 128-255.)
 const (
-	ControlCheckNow svc.Cmd = 128
-	ControlReleased svc.Cmd = 129
+	ControlCheckNow       svc.Cmd = 128
+	ControlReleased       svc.Cmd = 129
+	ControlRepairWebView2 svc.Cmd = 130
 )
+
+func RequestWebView2Repair() error {
+	if st, _ := Status(); st != Running {
+		return fmt.Errorf("ABA's service isn't running (%s)", st)
+	}
+	return Control(ControlRepairWebView2)
+}
 
 // Send tells the running service something (see Signal).
 func Send(sig Signal) error {
@@ -295,3 +398,101 @@ func waitFor(want svc.State, timeout time.Duration) error {
 	}
 	return fmt.Errorf("service did not reach the expected state within %v (see %s)", timeout, paths.LogFile())
 }
+
+// Name is how the service is listed: in services.msc and Task Manager's
+// Services tab ("File Access Monitor"), and its key name.
+func Name() string { return paths.ServiceDisplayName + " (" + paths.ServiceName + ")" }
+
+// Program is the program the service is registered to run, as Windows has it
+// (works without admin rights: signed-in users may read the service's
+// settings, see lockedSDDL).
+func Program() (string, error) {
+	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseServiceHandle(h)
+	name, _ := windows.UTF16PtrFromString(paths.ServiceName)
+	sh, err := windows.OpenService(h, name, windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return "", err
+	}
+	s := &mgr.Service{Name: paths.ServiceName, Handle: sh}
+	defer s.Close()
+	c, err := s.Config()
+	if err != nil {
+		return "", err
+	}
+	return firstArg(c.BinaryPathName), nil
+}
+
+// Enabled reports whether the service starts with Windows (automatic; not
+// manual or disabled).
+func Enabled() (bool, error) {
+	m, s, err := open()
+	if err != nil {
+		return false, err
+	}
+	defer m.Disconnect()
+	defer s.Close()
+	c, err := s.Config()
+	if err != nil {
+		return false, err
+	}
+	return c.StartType == mgr.StartAutomatic, nil
+}
+
+// startBlocked: the service is set to Disabled, so Windows won't start it.
+func startBlocked() error {
+	m, s, err := open()
+	if err != nil {
+		return nil // not there, or can't look: the start itself will say
+	}
+	defer m.Disconnect()
+	defer s.Close()
+	if c, err := s.Config(); err == nil && c.StartType == mgr.StartDisabled {
+		return fmt.Errorf("it is set to Disabled in Windows' services, so Windows won't start it")
+	}
+	return nil
+}
+
+// KillHung ends a service that runs but has stopped responding (its process,
+// not a stop request, which a hung service doesn't answer). Its process
+// ending without reporting that it stopped is a failure to Windows, so the
+// service's recovery actions start it again (InstallOrUpdate). Only the stop
+// check (as SYSTEM) calls it, at most three times an hour
+// (offwatch.HangRestarts).
+func KillHung() error {
+	m, s, err := open()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	defer s.Close()
+	q, err := s.Query()
+	if err != nil {
+		return err
+	}
+	if q.ProcessId == 0 {
+		return errors.New("the service has no process")
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, q.ProcessId)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	if err := windows.TerminateProcess(h, 1); err != nil {
+		return err
+	}
+	// Ended only once it has: a process a debugger holds is told to end
+	// and doesn't until the debugger lets go (final Windows run, line 19).
+	if ev, err := windows.WaitForSingleObject(h, 15000); err != nil || ev != windows.WAIT_OBJECT_0 {
+		return errors.New("its process didn't end (something holds it)")
+	}
+	return nil
+}
+
+// LastEnd: systemd's note of why the last run ended (Linux only: see
+// svcctl_linux.go); launchd and Windows' service manager keep none that
+// this needs (a restart by them is told as the service ending).
+func LastEnd() (why string, at time.Time) { return "", time.Time{} }

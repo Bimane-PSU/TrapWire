@@ -5,8 +5,12 @@ package provenance
 // or for development only): Error says how.
 func describe(r Result) string {
 	switch {
+	case r.Revoked:
+		return "signed by " + r.Signer + ", but " + RevokedError + ": taken as unsigned"
 	case r.Valid:
 		return "signed by " + r.Signer
+	case r.Unknown:
+		return "signature not checked (" + r.Error + ")"
 	case r.Error != "":
 		return "no valid signature: " + r.Error
 	}

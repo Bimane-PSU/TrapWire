@@ -35,11 +35,18 @@ type shellExecuteInfo struct {
 
 var procShellExecuteEx = windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW")
 
+// elevated reports whether this process runs as administrator (a
+// variable for the tests).
+var elevated = winsec.IsElevated
+
 // requireAdmin returns nil if elevated. Otherwise it relaunches the same
 // command through UAC, waits for it, and returns errRelaunched.
 func requireAdmin() error {
-	if winsec.IsElevated() {
+	if elevated() {
 		return nil
+	}
+	if yesMode {
+		return errNeedsAdmin
 	}
 	fmt.Println()
 	fmt.Println(" " + ui.Warn.Bold(true).Render("!") + " " + ui.Plain.Render("This needs administrator rights.") +
@@ -52,12 +59,15 @@ func requireAdmin() error {
 }
 
 // requireAdminQuietly is requireAdmin for a command that only opens
-// something (a report page): the administrator copy runs in a minimized
+// something (a window): the administrator copy runs in a minimized
 // window that closes by itself, and this one closes too once it's done.
 // why says what the administrator rights are for.
 func requireAdminQuietly(why string) error {
 	if winsec.IsElevated() {
 		return nil
+	}
+	if yesMode {
+		return errNeedsAdmin
 	}
 	fmt.Println()
 	fmt.Println(" " + ui.Plain.Render(why))
@@ -74,13 +84,8 @@ func requireAdminQuietly(why string) error {
 func relaunchElevated(show int32, pause bool) error {
 	exe, _ := os.Executable()
 	var args []string
-	for _, a := range os.Args[1:] {
-		if a != pauseFlag {
-			args = append(args, syscall.EscapeArg(a))
-		}
-	}
-	if pause {
-		args = append(args, pauseFlag)
+	for _, a := range elevatedArgs(os.Args[1:], pause) {
+		args = append(args, syscall.EscapeArg(a))
 	}
 	verb, _ := windows.UTF16PtrFromString("runas")
 	file, _ := windows.UTF16PtrFromString(exe)
@@ -125,3 +130,7 @@ func shouldPause() bool {
 	}
 	return strings.EqualFold(snap[me.PPID].Exe, "explorer.exe")
 }
+
+// installerUmask: nothing on Windows (what's installed takes the program
+// folder's permissions).
+func installerUmask() {}

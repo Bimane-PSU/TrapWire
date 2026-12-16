@@ -1,6 +1,7 @@
 package svcctl
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -112,5 +113,86 @@ func TestHardenARealService(t *testing.T) {
 	}
 	if changed, err := harden(name, "after"); err != nil || changed {
 		t.Fatalf("second harden: changed=%v err=%v (nothing should be left to do)", changed, err)
+	}
+}
+
+// A start right after a stop can get "already running" while the old
+// program is still on its way out: it's tried again, not given up on.
+func TestStartPatientlyWaitsOutTheOldProgram(t *testing.T) {
+	calls, slept := 0, 0
+	start := func() error {
+		calls++
+		if calls < 4 {
+			return windows.ERROR_SERVICE_ALREADY_RUNNING
+		}
+		return nil
+	}
+	if err := startPatiently(start, func() bool { return false }, 60, func(time.Duration) { slept++ }); err != nil {
+		t.Fatalf("startPatiently: %v", err)
+	}
+	if calls != 4 || slept != 3 {
+		t.Fatalf("calls %d, slept %d; want 4 and 3", calls, slept)
+	}
+
+	// someone else started it meanwhile: fine
+	calls = 0
+	always := func() error { calls++; return windows.ERROR_SERVICE_ALREADY_RUNNING }
+	if err := startPatiently(always, func() bool { return true }, 60, func(time.Duration) {}); err != nil || calls != 1 {
+		t.Fatalf("started by someone else: err %v after %d calls", err, calls)
+	}
+
+	// it never ends: give up after the tries, with Windows' answer
+	calls = 0
+	if err := startPatiently(always, func() bool { return false }, 5, func(time.Duration) {}); !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) || calls != 5 {
+		t.Fatalf("never ends: err %v after %d calls", err, calls)
+	}
+
+	// any other error: straight back
+	calls = 0
+	denied := func() error { calls++; return windows.ERROR_ACCESS_DENIED }
+	if err := startPatiently(denied, func() bool { return false }, 60, func(time.Duration) {}); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || calls != 1 {
+		t.Fatalf("access denied: err %v after %d calls", err, calls)
+	}
+}
+
+// An update right after the service (re)started: Windows refuses the stop
+// while the service is still starting. It's sent again until it's taken,
+// not given up on as "the requested control is not valid".
+func TestStopPatientlyWaitsOutAStartingService(t *testing.T) {
+	calls, slept := 0, 0
+	stop := func() error {
+		calls++
+		if calls < 5 {
+			return windows.ERROR_INVALID_SERVICE_CONTROL
+		}
+		return nil
+	}
+	starting := func() State { return Starting }
+	if err := stopPatiently(stop, starting, 120, func(time.Duration) { slept++ }); err != nil {
+		t.Fatalf("stopPatiently: %v", err)
+	}
+	if calls != 5 || slept != 4 {
+		t.Fatalf("calls %d, slept %d; want 5 and 4", calls, slept)
+	}
+
+	// already stopping (cannot accept control) and then stopped: fine
+	calls = 0
+	busy := func() error { calls++; return windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL }
+	if err := stopPatiently(busy, func() State { return Stopped }, 120, func(time.Duration) {}); err != nil || calls != 1 {
+		t.Fatalf("stopped meanwhile: err %v after %d calls", err, calls)
+	}
+
+	// never takes it: give up after the tries, with Windows' answer
+	calls = 0
+	never := func() error { calls++; return windows.ERROR_INVALID_SERVICE_CONTROL }
+	if err := stopPatiently(never, starting, 5, func(time.Duration) {}); !errors.Is(err, windows.ERROR_INVALID_SERVICE_CONTROL) || calls != 5 {
+		t.Fatalf("never takes it: err %v after %d calls", err, calls)
+	}
+
+	// any other error: straight back
+	calls = 0
+	denied := func() error { calls++; return windows.ERROR_ACCESS_DENIED }
+	if err := stopPatiently(denied, starting, 120, func(time.Duration) {}); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || calls != 1 {
+		t.Fatalf("access denied: err %v after %d calls", err, calls)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -135,13 +136,24 @@ func ImagePath(pid uint32) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Deleted while running (a package upgrade does that to every running
-	// program, and a stealer may do it to itself): the name it had.
-	if strings.HasSuffix(p, " (deleted)") {
-		return strings.TrimSuffix(p, " (deleted)"), nil
-	}
 	var running, named unix.Stat_t
-	if unix.Stat(link, &running) != nil {
+	statOK := unix.Stat(link, &running) == nil
+	// Deleted while running (a package upgrade does that to every running
+	// program, and a stealer may do it to itself): the name it had, when
+	// the running file itself earns it (see keepDeletedName); otherwise its
+	// own view's name, which nothing vouches for. A program run from memory
+	// keeps its "/memfd:" name (that is what says so). A file whose real
+	// name ends in " (deleted)" isn't deleted: it still has a name on disk.
+	if name, ok := strings.CutSuffix(p, " (deleted)"); ok && (!statOK || running.Nlink == 0 || strings.HasPrefix(p, "/memfd:")) {
+		if strings.HasPrefix(p, "/memfd:") {
+			return name, nil
+		}
+		if statOK && keepDeletedName(name, &running, sameView(pid), false, startedAtName(pid, name, &running)) {
+			return name, nil
+		}
+		return fmt.Sprintf("/proc/%d/root%s", pid, name), nil
+	}
+	if !statOK {
 		return p, nil
 	}
 	if unix.Stat(p, &named) == nil && running.Dev == named.Dev && running.Ino == named.Ino {
@@ -151,6 +163,70 @@ func ImagePath(pid uint32) (string, error) {
 		return hp, nil
 	}
 	return fmt.Sprintf("/proc/%d/root%s", pid, p), nil
+}
+
+// keepDeletedName: a program or library, deleted since it was started or
+// loaded under name, is still judged by that name (and by the folder it was
+// in) only when the running file itself earns it:
+//   - a system file: it belongs to root, nobody else can write to it, it is
+//     on the system disk, in the folder name is in, and that folder is
+//     root's (what a package upgrade leaves running). Only root can make
+//     such a file, so nothing else can be passed off as one: not a file of
+//     its own run through a view of its own, nor one renamed to look like it.
+//     A program also has to see the files as ABA does (same), and ABA's
+//     record of its start must have seen it at that very name (atStart):
+//     a root-owned program held through a view of its own where it sits at
+//     another program's name, until an update deletes it, was never at that
+//     name, and with no record nothing says it was. A library (anyView) is
+//     vouched for by what it is, in whatever view.
+//   - anything else, only in ABA's own view and outside root's folders,
+//     where the name is no better than the file was.
+//
+// Never through a link: what is at the name now, if anything, must be a
+// plain file on the running file's disk, and the folder must be the one
+// name says (no folder on the way turned into a link since).
+func keepDeletedName(name string, running *unix.Stat_t, same, anyView, atStart bool) bool {
+	dir := filepath.Dir(name)
+	var now, folder unix.Stat_t
+	there := unix.Lstat(name, &now) == nil
+	if there && (now.Mode&unix.S_IFMT != unix.S_IFREG || now.Dev != running.Dev) {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(dir); err != nil || real != dir || unix.Stat(dir, &folder) != nil {
+		return false
+	}
+	rootDir, _ := provenance.RootOnly(dir)
+	system := running.Uid == 0 && running.Mode&0o022 == 0 && running.Dev == folder.Dev && systemDisk(running.Dev)
+	return keepDeletedIn(same, anyView, system, rootDir, atStart)
+}
+
+// keepDeletedIn is keepDeletedName's rule once the files are looked at.
+func keepDeletedIn(same, anyView, system, rootDir, atStart bool) bool {
+	if system && rootDir {
+		return anyView || (same && atStart)
+	}
+	return same && !rootDir
+}
+
+// systemDisk: dev holds the system's own folders (/, /usr, /opt, /var), as
+// ABA sees them: not a disk someone plugged in or a disk image they mounted.
+func systemDisk(dev uint64) bool {
+	for _, d := range []string{"/", "/usr", "/usr/local", "/opt", "/var"} {
+		var st unix.Stat_t
+		if unix.Stat(d, &st) == nil && st.Dev == dev {
+			return true
+		}
+	}
+	return false
+}
+
+// sameView: process pid sees the files exactly as ABA does (its mount
+// namespace is ABA's own). Then the names /proc gives of its files are
+// ABA's own names for them.
+func sameView(pid uint32) bool {
+	theirs, err1 := os.Readlink(fmt.Sprintf("/proc/%d/ns/mnt", pid))
+	ours, err2 := os.Readlink("/proc/self/ns/mnt")
+	return err1 == nil && err2 == nil && theirs != "" && theirs == ours
 }
 
 type mount struct{ dev, root, point string }
@@ -211,9 +287,15 @@ func under(p, dir string) (rest string, ok bool) {
 // its own view) on this system: through the mount it's on. "" if it isn't
 // reachable here, or isn't the same file.
 func hostPath(pid uint32, p string, running *unix.Stat_t) string {
+	return hostPathIn(mounts(strconv.Itoa(int(pid))), mounts("self"), p, running)
+}
+
+// hostPathIn is hostPath on the process's mount table (theirs) and ABA's
+// own (ours).
+func hostPathIn(theirs, ours []mount, p string, running *unix.Stat_t) string {
 	var best mount
 	found := false
-	for _, m := range mounts(strconv.Itoa(int(pid))) {
+	for _, m := range theirs {
 		if _, ok := under(p, m.point); ok && (!found || len(m.point) >= len(best.point)) {
 			best, found = m, true
 		}
@@ -223,7 +305,7 @@ func hostPath(pid uint32, p string, running *unix.Stat_t) string {
 	}
 	rest, _ := under(p, best.point)
 	inFS := filepath.Join(best.root, rest) // the path inside that file system
-	for _, m := range mounts("self") {
+	for _, m := range ours {
 		if m.dev != best.dev {
 			continue
 		}
@@ -240,6 +322,53 @@ func hostPath(pid uint32, p string, running *unix.Stat_t) string {
 	return ""
 }
 
+// HereName is the name on this system of the file process pid knows as p,
+// in its own view. A sandboxed app sees its files under names that mean
+// something else here, or nothing: a flatpak's /app/bin/borg is a file
+// under /var/lib/flatpak, and its /usr/bin/python3.13 is the flatpak
+// runtime's, not this system's. Judged by the name it gave, such a file
+// "isn't root's" (no such file here) and a genuine sandboxed app looked like
+// one running code anything running as you could have put there (Pika
+// Backup frozen as a stealer for opening its folder picker, 2026-12-10).
+//
+// p itself when that's the same file here, when it can't be reached from
+// here (judged by the name it gave, as before), or when there's no telling.
+func HereName(pid uint32, p string) string {
+	if p == "" || !filepath.IsAbs(p) {
+		return p
+	}
+	var theirs unix.Stat_t
+	if unix.Stat(fmt.Sprintf("/proc/%d/root%s", pid, p), &theirs) != nil {
+		return p
+	}
+	var t mountTables
+	return t.here(pid, p, &theirs)
+}
+
+// mountTables are a process's mount table and ABA's own, read once for
+// every file of it looked at.
+type mountTables struct {
+	theirs, ours   []mount
+	read           bool
+	same, viewRead bool
+}
+
+// here is the name on this system of the file running (p in process pid's
+// own view): see HereName.
+func (t *mountTables) here(pid uint32, p string, running *unix.Stat_t) string {
+	var named unix.Stat_t
+	if unix.Stat(p, &named) == nil && named.Dev == running.Dev && named.Ino == running.Ino {
+		return p
+	}
+	if !t.read {
+		t.theirs, t.ours, t.read = mounts(strconv.Itoa(int(pid))), mounts("self"), true
+	}
+	if hp := hostPathIn(t.theirs, t.ours, p, running); hp != "" {
+		return hp
+	}
+	return p
+}
+
 // Args returns a process's arguments as it was started with them.
 func Args(pid uint32) ([]string, error) {
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
@@ -251,6 +380,19 @@ func Args(pid uint32) ([]string, error) {
 		return nil, nil
 	}
 	return strings.Split(string(b), "\x00"), nil
+}
+
+// Environ returns the environment a process was started with (NAME=value),
+// or nil if it can't be read (an empty one is empty, not nil).
+func Environ(pid uint32) []string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(int(pid)) + "/environ")
+	if err != nil {
+		return nil
+	}
+	if len(b) == 0 {
+		return []string{}
+	}
+	return strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
 }
 
 // CommandLine returns the process command line, the way you'd type it.
@@ -348,6 +490,37 @@ func systemPID(pid uint32) bool {
 	}
 	st, err := ReadStat(pid)
 	return err == nil && (st.PPID == 2 || st.Flags&pfKThread != 0)
+}
+
+// coreProcess reports whether pid is init, a kernel thread, or systemd's
+// own (the system's systemd-journald, -logind, -udevd..., and each person's
+// `systemd --user`, which the whole desktop runs under): ABA never freezes
+// or ends one, whatever tree it's found in. (Windows' version, PC round 4:
+// csrss, winlogon and dwm were frozen with a hidden Edge that had a reused
+// parent number. A Linux parent number is always the live parent, so no
+// tree should reach these: this is the last line. The desktop's compositor
+// isn't here: a stealer's own headless gnome-shell or weston, its hidden
+// desktop, is frozen with it; yours is never in its tree.)
+func coreProcess(pid uint32) bool {
+	if systemPID(pid) {
+		return true
+	}
+	img, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	return err == nil && coreImage(strings.TrimSuffix(img, " (deleted)"))
+}
+
+// coreImage: img is systemd's own program, in a system folder.
+func coreImage(img string) bool {
+	base := filepath.Base(img)
+	if base != "systemd" && !strings.HasPrefix(base, "systemd-") {
+		return false
+	}
+	for _, d := range []string{"/usr/lib/systemd/", "/lib/systemd/", "/usr/lib64/systemd/", "/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"} {
+		if strings.HasPrefix(img, d) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- who a process runs as ----
@@ -454,6 +627,13 @@ func UserID(pid uint32) (string, error) {
 	return strconv.FormatUint(uint64(c.uid), 10), nil
 }
 
+// ServiceProcess reports whether pid runs as root or another system
+// account, not as a person. false when it can't be told.
+func ServiceProcess(pid uint32) bool {
+	u, err := UserID(pid)
+	return err == nil && ServiceAccount(u)
+}
+
 // ServiceAccount reports whether the account with this ID is one that system
 // services run as (root included), not a person.
 func ServiceAccount(id string) bool {
@@ -509,8 +689,59 @@ func ForeignCode(pid uint32) (file string, found bool) {
 		return "", false
 	}
 	defer f.Close()
+	var t mountTables
+	here := func(rng, p string, deleted bool) string { return t.mapped(pid, rng, p, deleted) }
+	return foreignIn(f, here, foreignLib)
+}
+
+// mapped is the name on this system of the file process pid has loaded at
+// rng ("7f1c…-7f1d…", as /proc/<pid>/maps gives it) under the name p, in
+// its own view (see HereName). Of a file deleted since, the name here of
+// the folder it was in, with its own name.
+func (t *mountTables) mapped(pid uint32, rng, p string, deleted bool) string {
+	lo, hi, ok := strings.Cut(rng, "-")
+	a, err1 := strconv.ParseUint(lo, 16, 64)
+	b, err2 := strconv.ParseUint(hi, 16, 64)
+	if !ok || err1 != nil || err2 != nil {
+		return p
+	}
+	// The very file it has loaded (map_files: root only), whatever its name.
+	var running unix.Stat_t
+	statOK := unix.Stat(fmt.Sprintf("/proc/%d/map_files/%x-%x", pid, a, b), &running) == nil
+	if deleted {
+		return deletedLib(pid, p, statOK && keepDeletedName(p, &running, t.sameView(pid), true, false))
+	}
+	if !statOK {
+		return p
+	}
+	return t.here(pid, p, &running)
+}
+
+// deletedLib is the name to judge a library by that process pid loaded as
+// p and that was deleted since (see foreignLib: the folder it was in
+// vouches for it): p when the loaded file earns it (keep, see
+// keepDeletedName); otherwise its own view's name, which counts as
+// foreign code.
+func deletedLib(pid uint32, p string, keep bool) string {
+	if keep {
+		return p
+	}
+	return fmt.Sprintf("/proc/%d/root%s", pid, p)
+}
+
+// sameView, read once for every file of a process looked at.
+func (t *mountTables) sameView(pid uint32) bool {
+	if !t.viewRead {
+		t.same, t.viewRead = sameView(pid), true
+	}
+	return t.same
+}
+
+// foreignIn is ForeignCode on a process's maps (r); here names a loaded
+// file on this system (see mapped), foreign judges it (foreignLib).
+func foreignIn(r io.Reader, here func(rng, p string, deleted bool) string, foreign func(p string, deleted bool) bool) (file string, found bool) {
 	seen := map[string]bool{}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
 		// 7f1c…-7f1c… r-xp 00000000 08:02 1234  /usr/lib/x86_64-linux-gnu/libc.so.6
@@ -520,6 +751,7 @@ func ForeignCode(pid uint32) (file string, found bool) {
 			continue
 		}
 		p := line[strings.Index(line, f[5]):]
+		deleted := strings.HasSuffix(p, " (deleted)")
 		p = strings.TrimSuffix(p, " (deleted)")
 		if !strings.HasPrefix(p, "/") || seen[p] {
 			continue
@@ -529,11 +761,35 @@ func ForeignCode(pid uint32) (file string, found bool) {
 			strings.HasPrefix(p, "/proc/") || strings.HasPrefix(p, "/anon_hugepage") || strings.HasPrefix(p, "/[") {
 			continue
 		}
-		if ok, _ := provenance.RootOnly(p); !ok {
+		if p = here(f[0], p, deleted); foreign(p, deleted) {
 			return p, true
 		}
 	}
 	return "", false
+}
+
+// foreignLib says whether the loaded library p (deleted: gone from its
+// folder since it was loaded) could have been put there by something running
+// as you. A system update deletes the old version of every library it
+// replaces (libpng16.so.16.58.0 gives way to …16.59.0), and the programs
+// already running keep the old one until they restart: the file is gone, so
+// the folder it was in is what vouches for it. Only root can add or remove
+// files in a root-only folder; a library loaded from your folders and then
+// deleted stays foreign.
+func foreignLib(p string, deleted bool) bool {
+	if strings.HasPrefix(p, "/proc/") {
+		return true // (a deleted file of a view of its own: see deletedLib)
+	}
+	if ok, _ := provenance.RootOnly(p); ok {
+		return false
+	}
+	if deleted {
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			ok, _ := provenance.RootOnly(filepath.Dir(p))
+			return !ok
+		}
+	}
+	return true
 }
 
 // InjectedCode looks inside a running process for code nobody vouches for
@@ -559,3 +815,37 @@ func SideLoaded(pid uint32, image string, signed func(path string) bool) (lib st
 
 // WorkingDir is the folder a process runs in.
 func WorkingDir(pid uint32) string { return Cwd(pid) }
+
+// Siblings: only Windows has the loaders that hollow out programs and exit
+// (see siblingsIn); elsewhere there is nothing to add.
+func Siblings(pid uint32, within time.Duration) []Ancestor { return nil }
+
+// CodePutIn looks inside a running app for code put into it from outside:
+// a library loaded from a place anything running as you could have put it
+// (see foreignLib), other than the app's own folder (an app installed in
+// your folders brings its own libraries). The same judgement as
+// InjectedCode, deleted libraries included.
+func CodePutIn(pid uint32, image string) (detail string, found bool) {
+	if image == "" || strings.HasPrefix(image, "/proc/") {
+		return "", false
+	}
+	f, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var t mountTables
+	here := func(rng, p string, deleted bool) string { return t.mapped(pid, rng, p, deleted) }
+	if p, ok := foreignIn(f, here, func(p string, deleted bool) bool {
+		return foreignLib(p, deleted) && !inAppFolder(p, image)
+	}); ok {
+		return "it's running code from " + p + ", loaded into it from outside its own folder", true
+	}
+	return "", false
+}
+
+// inAppFolder: p is in the folder of the app's program image, or below it.
+func inAppFolder(p, image string) bool {
+	dir := filepath.Dir(image)
+	return dir != "/" && dir != "." && strings.HasPrefix(p, dir+"/")
+}

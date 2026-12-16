@@ -8,10 +8,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 )
 
 var fakeDBs = map[string]func(*Gen) []byte{
 	"Login Data": genLoginData, "Cookies": genCookies, "Web Data": genWebData, "key4.db": genKey4, "cookies.sqlite": genMozCookies,
+	"logins.db": genFirefoxLoginsDB,
 }
 
 // The fake databases must hold up to a look at the folder listing: never the
@@ -60,6 +63,11 @@ func TestFakeDatabasesOpenInSQLite(t *testing.T) {
 	if err != nil {
 		t.Skip("no python to check the databases with")
 	}
+	// Windows' "python" may be the Microsoft Store's stand-in, which only
+	// says "Python was not found" (exit code 9009): not a Python.
+	if out, err := exec.Command(py, "-c", "print('aba-python-ok')").CombinedOutput(); err != nil || !strings.Contains(string(out), "aba-python-ok") {
+		t.Skipf("%s doesn't run Python code (the Microsoft Store's alias?): %v %s", py, err, strings.TrimSpace(string(out)))
+	}
 	dir := t.TempDir()
 	for name, gen := range fakeDBs {
 		for i := 0; i < 5; i++ {
@@ -74,6 +82,7 @@ queries = {
  "Web Data": "SELECT name_on_card, expiration_month, card_number_encrypted FROM credit_cards",
  "key4.db": "SELECT item1, item2 FROM metaData WHERE id = 'password'",
  "cookies.sqlite": "SELECT host, name, value FROM moz_cookies",
+ "logins.db": "SELECT origin, secFields, guid, timeCreated FROM loginsL WHERE is_deleted = 0",
 }
 bad = 0
 for path in sorted(glob.glob(os.path.join(sys.argv[1], "*"))):
@@ -83,6 +92,13 @@ for path in sorted(glob.glob(os.path.join(sys.argv[1], "*"))):
         ok = con.execute("PRAGMA integrity_check").fetchall()
         rows = con.execute(queries[name]).fetchall()
         tables = con.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]
+        if name == "logins.db":
+            # Firefox's schema version, its other tables there (and empty)
+            ver = con.execute("PRAGMA user_version").fetchone()[0]
+            others = [con.execute("SELECT count(*) FROM " + t).fetchone()[0] for t in ("loginsM", "loginsSyncMeta", "breachesL")]
+            if ver != 5 or others != [0, 0, 0] or not all(r[1].count(".") == 4 for r in rows):
+                bad += 1
+                print("BAD", path, "version", ver, others, rows[:1])
         if ok != [("ok",)] or not rows or any(r[0] is None for r in rows):
             bad += 1
             print("BAD", path, ok, rows[:2])
@@ -100,5 +116,37 @@ sys.exit(1 if bad else 0)
 	t.Logf("\n%s", out)
 	if err != nil {
 		t.Fatalf("SQLite rejected a fake database: %v", err)
+	}
+}
+
+// Every fake Firefox has a logins.db next to its logins.json, and an install
+// planted before it gets one at the update's refresh: its content revision
+// is above the one it was planted with (install.RefreshDecoys).
+func TestFakeFirefoxHasLoginsDB(t *testing.T) {
+	h := t.TempDir()
+	u := config.UserInfo{SID: "1000", Name: "someone", Profile: h, LocalAppData: h, RoamingAppData: h}
+	seen := 0
+	for _, s := range Catalog {
+		if s.Files == nil {
+			continue
+		}
+		var json, db bool
+		for _, f := range s.Files(u) {
+			json = json || filepath.Base(f.Path) == "logins.json"
+			db = db || filepath.Base(f.Path) == "logins.db"
+		}
+		if !json || s.ID == "thunderbird" || strings.HasPrefix(s.ID, "thunderbird") {
+			continue
+		}
+		seen++
+		if !db {
+			t.Errorf("%s: logins.json but no logins.db", s.ID)
+		}
+		if ContentRev(s.ID) < 3 {
+			t.Errorf("%s: content revision %d: installs planted before logins.db wouldn't get it", s.ID, ContentRev(s.ID))
+		}
+	}
+	if seen == 0 {
+		t.Fatal("no fake Firefox in this system's catalog")
 	}
 }

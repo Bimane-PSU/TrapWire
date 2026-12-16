@@ -14,7 +14,9 @@ package origin
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -24,7 +26,40 @@ type Origin struct {
 	File     string `json:"file"`               // the file that carries the mark
 	URL      string `json:"url,omitempty"`      // the download address
 	Referrer string `json:"referrer,omitempty"` // the page it was downloaded from (or, Windows, the archive it was unpacked from)
-	Via      string `json:"via,omitempty"`      // the app that downloaded it, when the system says (macOS)
+	Via      string `json:"via,omitempty"`      // the app that downloaded it, when the system says (macOS; Linux: curl)
+	// When is when it was downloaded, when the system says (macOS's
+	// quarantine attribute keeps the moment). Zero: not known.
+	When time.Time `json:"when,omitzero"`
+}
+
+// archiveExts are the archive kinds ABA names "came out of".
+var archiveExts = []string{".zip", ".7z", ".rar", ".tar", ".tgz", ".gz", ".xz", ".bz2", ".zst", ".cab", ".iso", ".img", ".dmg", ".tar.gz", ".tar.xz"}
+
+// IsArchive reports whether name is an archive by its ending.
+func IsArchive(name string) bool {
+	n := strings.ToLower(name)
+	for _, e := range archiveExts {
+		if strings.HasSuffix(n, e) && len(n) > len(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// ArchivePath is the archive the file was unpacked from, when the mark
+// says so: File Explorer puts the archive's own path where a browser puts
+// the page ("ReferrerUrl=C:\Users\bob\Downloads\setup.zip"). "" when
+// it doesn't.
+func (o *Origin) ArchivePath() string {
+	if o == nil || o.Referrer == "" || Web(o.Referrer) || strings.Contains(o.Referrer, "://") {
+		return ""
+	}
+	r := o.Referrer
+	local := len(r) > 3 && r[1] == ':' && (r[2] == '\\' || r[2] == '/') || strings.HasPrefix(r, `\\`) || strings.HasPrefix(r, "/")
+	if !local || !IsArchive(r) {
+		return ""
+	}
+	return r
 }
 
 // Where is the one-line form: the address, or the next best thing.
@@ -65,7 +100,9 @@ const maxLen = 400
 func clean(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == unicode.ReplacementChar {
+		// (and the characters that turn text around or hide it: a stamp
+		// can't make "exe.pdf" read as "fdp.exe")
+		if unicode.IsControl(r) || r == unicode.ReplacementChar || r == 0x200e || r == 0x200f || r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 || r == 0xfeff {
 			return -1
 		}
 		return r
@@ -96,4 +133,22 @@ func (o *Origin) Line(image string) string {
 		s += " (" + filepath.Base(o.File) + ")"
 	}
 	return s
+}
+
+// quarantine reads macOS's quarantine attribute ("flags;time;app;id": the
+// time in hex seconds): the app that brought the file in and when. A time
+// before 2001 or past tomorrow is a lie or a broken value: left out.
+func quarantine(q string) (via string, when time.Time) {
+	f := strings.Split(q, ";")
+	if len(f) < 3 {
+		return "", time.Time{}
+	}
+	via = cut(clean(f[2]), 64)
+	if n, err := strconv.ParseInt(strings.TrimSpace(f[1]), 16, 64); err == nil {
+		t := time.Unix(n, 0)
+		if t.After(time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)) && t.Before(time.Now().Add(24*time.Hour)) {
+			when = t
+		}
+	}
+	return via, when
 }

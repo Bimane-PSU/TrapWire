@@ -1,14 +1,27 @@
 # A Better Antivirus installer.
 #
-#   irm https://raw.githubusercontent.com/vulnix0x4/a-better-antivirus/main/install.ps1 | iex
+#   irm https://update.abetterantivirus.com/install.ps1 | iex
 #
-# Downloads the latest release for this PC, checks that the release's
-# SHA256SUMS.txt carries a valid signature from ABA's release key (the same
-# key the automatic updates check, its public half written out below), checks
-# the download against that list, and runs `aba install` (which asks for admin
-# and continues in its own window). Afterwards `aba` works in this window too.
-# Pass other arguments with $env:ABA_ARGS, e.g. for a test VM:
-#   $env:ABA_ARGS = 'install --yes --preset strict --learning 0'
+# Downloads the latest release for this PC from ABA's update site
+# (update.abetterantivirus.com), the way the automatic updates do: the site's
+# release manifest and the release's SHA256SUMS.txt must each carry a valid
+# signature from one of ABA's release keys (the same keys the automatic
+# updates check, their public halves written out below). Then it checks the
+# download against that list, and runs `aba install --yes --keep-settings`
+# (Windows asks for permission, and it continues in its own window). It asks
+# nothing, like ABA-Setup.exe: the recommended baits, the Balanced response
+# and automatic updates; then the ABA app opens, and its welcome tour offers
+# phone alerts, two more traps and NetShield. An install that's there already
+# is updated or repaired, its settings kept. Afterwards `aba` works in this
+# window too.
+# Pass other arguments with $env:ABA_ARGS, e.g. for a test VM (the app isn't
+# opened then):
+#   $env:ABA_ARGS = 'install --yes --preset strict'
+# NetShield's block lists for an unattended install (with --yes in ABA_ARGS):
+#   $env:ABA_NETSHIELD = 'malware,ads'   (or default, all, off)
+# The ABA app (aba-app.exe, ABA's window) comes along, checked the same way.
+# To leave it out, and have updates leave it out too:
+#   $env:ABA_NO_APP = '1'
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -34,9 +47,11 @@
         throw 'aba-install-stopped'
     }
 
-    # ABA's release key (ed25519, base64): the same one the automatic updates
-    # check (internal/update) and install.sh carries.
-    $releaseKey = 'VLEZ7MWwcu4LFSYPzA71J9M0WWbqQryOGki0GSvuihU='
+    # ABA's release keys (ed25519, base64): the ones the automatic updates
+    # check (internal/update: PublicKey, then NextKeys) and install.sh carries.
+    $releaseKeys = @('VLEZ7MWwcu4LFSYPzA71J9M0WWbqQryOGki0GSvuihU=', 'SC7IC0R0KPMKpJ3WN8sxEIO1RnQYPUrJAtif/8SvdTE=', 'ul/gh0qnU2YnidyWEM1Z9uVRjeFMdLs5AUgfKAefmg0=')
+    # Where releases come from, and nowhere else.
+    $site = 'https://update.abetterantivirus.com'
 
     # >>> ed25519
     # Test-Ed25519 checks an ed25519 signature (RFC 8032) with the same
@@ -138,88 +153,302 @@
     Write-Host ''
 
     $dir = $null
+    $held = @()
     try {
         if ([Environment]::OSVersion.Version.Major -lt 10) {
             Stop-Install 'A Better Antivirus needs Windows 10 or 11.'
         }
-
-        $repo = 'vulnix0x4/a-better-antivirus'
-        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'amd64' }
-        try {
-            $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'aba-installer' } -TimeoutSec 30
-        } catch {
-            $status = $null
-            if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
-            if ($status -eq 403 -or $status -eq 429) {
-                Stop-Install 'GitHub is rate-limiting this network right now.' 'Wait a few minutes and run the command again.'
-            }
-            Stop-Install "Couldn't reach GitHub to find the latest release." 'Check your internet connection and run the command again.'
+        # What Windows lets run, said plainly before anything is downloaded:
+        # S mode runs only Store apps, Smart App Control blocks programs that
+        # aren't signed or known to Microsoft (ABA's aren't signed yet), and a
+        # PowerShell held to its "constrained" mode (Smart App Control, or a
+        # company's policy) can't run the checks below.
+        $sacOn = $false
+        $ciPolicy = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue
+        $sacHint = 'ABA can only run with Smart App Control off (Windows Security > App & browser control). Turning it off is your choice: it can''t be turned back on without resetting Windows.'
+        if ($ciPolicy -and $ciPolicy.SkuPolicyRequired -eq 1) {
+            Stop-Install 'This PC runs Windows in S mode, which only runs apps from the Microsoft Store, so ABA can''t run on it.' 'Leaving S mode is free (Settings > System > Activation), but it can''t be undone.'
         }
-        $tag = $rel.tag_name
-        $name = "aba_${tag}_windows_$arch.exe"
-        $asset = $rel.assets | Where-Object name -eq $name
-        $sums = $rel.assets | Where-Object name -eq 'SHA256SUMS.txt'
-        $sig = $rel.assets | Where-Object name -eq 'SHA256SUMS.txt.sig'
-        if (-not $asset -or -not $sums) { Stop-Install "Release $tag has no build for this PC ($arch)." }
-        if (-not $sig) { Stop-Install "Release $tag has no signature, so nothing was downloaded." 'Please open an issue on GitHub.' }
+        if ($ciPolicy -and $ciPolicy.VerifiedAndReputablePolicyState -eq 1) {
+            $sacOn = $true
+            Say '!' 'Smart App Control is on: Windows will most likely block ABA.' 'Yellow'
+            Write-Host "   $sacHint Trying anyway." -ForegroundColor $dim
+        }
+        if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+            $why = 'PowerShell is held to its "' + $ExecutionContext.SessionState.LanguageMode + '" mode here, so this installer can''t check the download.'
+            if ($sacOn) { Stop-Install $why $sacHint }
+            Stop-Install $why 'This is set by Smart App Control or by a company''s policy. ABA-Setup.exe from abetterantivirus.com may still work.'
+        }
 
+        $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { 'arm64' } else { 'amd64' }
+        $siteName = ([Uri]$site).Host
         # A fresh folder each time, so a half-finished earlier download is never reused.
         $dir = Join-Path $env:TEMP ('aba-install-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
         New-Item -ItemType Directory -Force $dir | Out-Null
+
+        # Test-Signed: $Signature (base64) is a release key's signature of
+        # $Message. The key that signed the manifest is tried first for the
+        # checksum list (each check takes a moment in Windows PowerShell).
+        $keyUsed = @{ key = $null }
+        function Test-Signed([byte[]]$Message, [string]$Signature) {
+            try { $sigBytes = [Convert]::FromBase64String($Signature.Trim()) } catch { return $false }
+            $keys = @($releaseKeys)
+            if ($keyUsed.key) { $keys = @($keyUsed.key) + @($releaseKeys | Where-Object { $_ -ne $keyUsed.key }) }
+            foreach ($k in $keys) {
+                $verdict = Test-Ed25519 ([Convert]::FromBase64String($k)) $Message $sigBytes
+                if (($verdict -is [bool]) -and $verdict) { $keyUsed.key = $k; return $true }
+            }
+            return $false
+        }
+        # Program Files as Windows itself has it, never from the environment;
+        # the 64-bit one also under 32-bit PowerShell on 64-bit Windows (where
+        # GetFolderPath says "Program Files (x86)").
+        function Get-ProgramFiles {
+            if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+                try {
+                    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+                    $pf = $hklm.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion').GetValue('ProgramFilesDir')
+                    if ($pf) { return [string]$pf }
+                } catch {}
+            }
+            return [Environment]::GetFolderPath('ProgramFiles')
+        }
+        # Whether an error is Windows' "the operation was canceled by the
+        # user" (1223: a declined administrator prompt), in any language.
+        function Test-Declined($err) {
+            $e = $err.Exception
+            while ($e) {
+                if ($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) { return $true }
+                $e = $e.InnerException
+            }
+            return $false
+        }
+        function Get-Hex([byte[]]$bytes) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
+        }
+
+        # Which release is the latest: the site's stable manifest, which must
+        # be signed with a release key (the site itself isn't trusted).
+        $manFile = Join-Path $dir 'latest.json'
+        try {
+            Invoke-WebRequest "$site/stable/latest.json" -OutFile $manFile -UseBasicParsing -TimeoutSec 30 -MaximumRedirection 0
+        } catch {
+            Stop-Install "Couldn't reach $siteName to find the latest release." 'Check your internet connection and run the command again.'
+        }
+        $manifest = $null
+        try {
+            if ((Get-Item $manFile).Length -le 65536) {
+                $signedManifest = [IO.File]::ReadAllText($manFile) | ConvertFrom-Json
+                $payload = [Convert]::FromBase64String([string]$signedManifest.manifest)
+                if (Test-Signed $payload ([string]$signedManifest.signature)) {
+                    $manifest = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
+                }
+            }
+        } catch { $manifest = $null }
+        if (-not $manifest) {
+            Stop-Install "The update site's release manifest isn't signed with ABA's key, so nothing was downloaded." 'Run the command again. If it keeps happening, please let us know.'
+        }
+        $tag = [string]$manifest.version
+        $v = '(0|[1-9][0-9]{0,5})'
+        if ($manifest.kind -cne 'aba-update-manifest' -or $manifest.schema -ne 1 -or $manifest.channel -cne 'stable' -or $tag -cnotmatch "^v$v\.$v\.$v\z") {
+            Stop-Install "The update site's release manifest isn't one this installer understands, so nothing was downloaded." 'Get the newest installer and run it again.'
+        }
+        $listSum = [string]$manifest.lists.'SHA256SUMS.txt'
+        if ($listSum -notmatch '^[0-9a-fA-F]{64}\z') { Stop-Install "Release $tag has no build for Windows yet." 'Try again later.' }
+        # Never back to an older release by surprise (a signed manifest from
+        # before, served again): not older than v0.12.3, nor than the ABA
+        # installed here. (Going back on purpose: that release's own
+        # ABA-Setup.exe. Nothing in the environment switches this off.)
+        $min = [version]'0.12.3'
+        $have = $null
+        # (Program Files from Windows itself, not the environment. Windows
+        # PowerShell 5.1 turns any error text from aba.exe into a stopping
+        # error here: none of that may stop the install. An aba.exe that
+        # won't run says no version: only the floor applies then.)
+        $haveExe = Join-Path (Get-ProgramFiles) 'File Access Monitor\aba.exe'
+        if (Test-Path -LiteralPath $haveExe) {
+            $hv = ''
+            try {
+                $ErrorActionPreference = 'Continue'
+                $hv = (& $haveExe --version 2>$null | Out-String)
+            } catch { $hv = '' } finally { $ErrorActionPreference = 'Stop' }
+            if ($hv -match '(\d{1,6})\.(\d{1,6})\.(\d{1,6})') { $have = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" }
+        }
+        $offered = [version]($tag.Substring(1))
+        if ($offered -lt $min -or ($have -and $offered -lt $have)) {
+            Stop-Install "The update site offered $tag, older than this installer allows or than the ABA installed here: not going on." 'Run the command again later.'
+        }
+        Say $ok "Latest release: $tag" 'Green' "signed manifest from $siteName"
+
+        $base = "$site/releases/$tag"
+        $name = "aba_${tag}_windows_$arch.exe"
+        # The app, unless asked to leave it out.
+        $noApp = "$env:ABA_NO_APP" -match '^(1|true|yes)$'
+        $appName = "aba-app_${tag}_windows_$arch.exe"
         $exe = Join-Path $dir 'aba.exe'
+        # aba install picks the app up from next to aba.exe, under this name.
+        $appExe = Join-Path $dir 'aba-app.exe'
+        # Where the baits go: a plain data file aba install takes from next
+        # to aba.exe (checked like the programs; a release from before it
+        # has none, and ABA then fetches it itself).
+        $placesName = 'bait-places.txt'
+        $placesFile = Join-Path $dir $placesName
         $sumFile = Join-Path $dir 'SHA256SUMS.txt'
         $sigFile = Join-Path $dir 'SHA256SUMS.txt.sig'
         try {
-            Invoke-WebRequest $asset.browser_download_url -OutFile $exe -UseBasicParsing -TimeoutSec 300
-            Invoke-WebRequest $sums.browser_download_url -OutFile $sumFile -UseBasicParsing -TimeoutSec 60
-            Invoke-WebRequest $sig.browser_download_url -OutFile $sigFile -UseBasicParsing -TimeoutSec 60
+            Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sumFile -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 0
+            Invoke-WebRequest "$base/SHA256SUMS.txt.sig" -OutFile $sigFile -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 0
         } catch {
             Stop-Install "The download didn't finish." 'Check your internet connection and run the command again.'
         }
-        Say $ok "Downloaded $tag" 'Green' ('{0:N1} MB, {1}' -f ($asset.size / 1MB), $arch)
 
-        # The checksum list must be signed with ABA's release key: whoever can
-        # change a release's files can change its checksum list too, but can't
-        # sign it.
+        # The checksum list must be signed with ABA's release key too, and be
+        # the very list the signed manifest names: whoever can change the
+        # site's files can change a checksum list, but can't sign it.
         $sumBytes = [IO.File]::ReadAllBytes($sumFile)
         $signed = $false
-        try {
-            $sigBytes = [Convert]::FromBase64String([IO.File]::ReadAllText($sigFile).Trim())
-            $verdict = Test-Ed25519 ([Convert]::FromBase64String($releaseKey)) $sumBytes $sigBytes
-            $signed = ($verdict -is [bool]) -and $verdict
-        } catch { $signed = $false }
-        if (-not $signed) {
-            Stop-Install "The release's checksum list isn't signed with ABA's key, so nothing was run." 'Run the command again. If it keeps happening, please open an issue on GitHub.'
+        try { $signed = Test-Signed $sumBytes ([IO.File]::ReadAllText($sigFile)) } catch { $signed = $false }
+        if (-not $signed -or (Get-Hex $sumBytes) -ne $listSum.ToUpper()) {
+            Stop-Install "The release's checksum list isn't signed with ABA's key, so nothing was run." 'Run the command again. If it keeps happening, please let us know.'
         }
         Say $ok "Signed with ABA's release key" 'Green' 'ed25519'
 
-        # The download's line in the list that was just verified (those bytes,
+        # Each file's line in the list that was just verified (those bytes,
         # not the file read again): "<sha256>  <name>".
-        $expected = $null
-        foreach ($line in ([Text.Encoding]::UTF8.GetString($sumBytes) -split "`n")) {
-            $parts = $line.Trim() -split '\s+'
-            if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -ceq $name) { $expected = $parts[0]; break }
+        function Find-Listed([string]$listed) {
+            foreach ($line in ([Text.Encoding]::UTF8.GetString($sumBytes) -split "`n")) {
+                $parts = $line.Trim() -split '\s+'
+                if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -ceq $listed -and $parts[0] -match '^[0-9a-fA-F]{64}\z') { return $parts[0] }
+            }
+            return $null
         }
-        $actual = (Get-FileHash $exe -Algorithm SHA256).Hash
-        if (-not $expected -or $actual -ne $expected.ToUpper()) {
-            Stop-Install "The download doesn't match the release's signed checksum, so it was not run." 'Run the command again. If it keeps happening, please open an issue on GitHub.'
+        if (-not (Find-Listed $name)) { Stop-Install "Release $tag has no build for this PC ($arch)." }
+        $withApp = (-not $noApp) -and [bool](Find-Listed $appName)
+        $withPlaces = [bool](Find-Listed $placesName)
+        try {
+            Invoke-WebRequest "$base/$name" -OutFile $exe -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0
+            if ($withApp) { Invoke-WebRequest "$base/$appName" -OutFile $appExe -UseBasicParsing -TimeoutSec 300 -MaximumRedirection 0 }
+            if ($withPlaces) { Invoke-WebRequest "$base/$placesName" -OutFile $placesFile -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 0 }
+        } catch {
+            Stop-Install "The download didn't finish." 'Check your internet connection and run the command again.'
+        }
+        $size = (Get-Item $exe).Length
+        if ($withApp) { $size += (Get-Item $appExe).Length }
+        Say $ok "Downloaded $tag" 'Green' ('{0:N1} MB, {1}' -f ($size / 1MB), $arch)
+
+        # The programs are held open from here until setup has finished, letting
+        # others only read them: what was checked is what setup runs and copies
+        # (anything running as you could otherwise swap a file in between).
+        $held = @()
+        $listed = @()
+        $pairs = @(, @($exe, $name))
+        if ($withApp) { $pairs += , @($appExe, $appName) }
+        if ($withPlaces) { $pairs += , @($placesFile, $placesName) }
+        foreach ($f in $pairs) {
+            $held += [IO.File]::Open($f[0], [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            $listed += $f[1]
+        }
+        # Each download hashed through the handle that holds it.
+        function Test-Listed($stream, [string]$listed) {
+            $expected = Find-Listed $listed
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $stream.Position = 0; $actual = -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
+            return [bool]($expected -and $actual -eq $expected.ToUpper())
+        }
+        $allListed = $true
+        for ($i = 0; $i -lt $held.Count; $i++) { if (-not (Test-Listed $held[$i] $listed[$i])) { $allListed = $false } }
+        if (-not $allListed) {
+            Stop-Install "The download doesn't match the release's signed checksum, so it was not run." 'Run the command again. If it keeps happening, please let us know.'
         }
         Say $ok 'Checksum matches the signed list' 'Green' 'SHA-256'
+        # Left out on purpose: aba install sees this next to aba.exe and
+        # remembers it, so updates don't bring the app back either. Held open
+        # like the programs (nobody may delete or change it until setup has
+        # finished). Whatever aba-app.exe turns up next to aba.exe is never
+        # trusted anyway: aba.exe installs only its own release's app.
+        if ($noApp) {
+            $off = [IO.File]::Open((Join-Path $dir 'aba-app.off'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+            $offText = [Text.Encoding]::ASCII.GetBytes("leave the app out`r`n")
+            $off.Write($offText, 0, $offText.Length)
+            $off.Flush()
+            $held += $off
+        }
 
         $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $installedExe = Join-Path (Get-ProgramFiles) 'File Access Monitor\aba.exe'
+        $wasThere = Test-Path $installedExe
         if (-not $admin -and -not $env:ABA_ARGS) {
-            Say $arrow 'Starting setup' 'Green' 'Windows asks for permission, then setup opens in its own window'
+            Say $arrow 'Starting setup' 'Green' 'Windows asks for permission, then setup runs in its own window'
+            if (-not $wasThere -and -not $noApp) {
+                # The setup window waits for Enter at the end (so it can be read): the app opens after that.
+                Write-Host '   When that window says "Press Enter to close this window", press Enter: ABA opens next.' -ForegroundColor $dim
+            }
         }
-        $argv = if ($env:ABA_ARGS) { $env:ABA_ARGS -split '\s+' } else { @('install') }
-        & $exe $argv
-        $code = $LASTEXITCODE
+        # No questions (the app's welcome tour asks); an install that's there keeps its settings.
+        $argv = if ($env:ABA_ARGS) { @($env:ABA_ARGS.Trim() -split '\s+') } else { @('install', '--yes', '--keep-settings') }
+        if ($env:ABA_ARGS) {
+            # Only setting ABA up (install) or --version: whatever set
+            # ABA_ARGS doesn't get to run something else as administrator,
+            # and it's said out loud first.
+            Write-Host " ! Using ABA_ARGS from your environment: $($argv -join ' ')" -ForegroundColor Red
+            if ($argv[0] -cne 'install' -and $argv[0] -cne '--version') {
+                Stop-Install "This installer only sets ABA up (install); it was asked to run `"$($argv[0])`"." 'Run aba yourself for anything else, once it''s installed.'
+            }
+            # From the environment only: unattended, as it is, Balanced or
+            # Strict, NetShield's lists; never a weaker level.
+            for ($i = 1; $i -lt $argv.Count; $i++) {
+                $a = $argv[$i]
+                if ($a -ceq '--preset' -and $i + 1 -lt $argv.Count -and ($argv[$i + 1] -ceq 'strict' -or $argv[$i + 1] -ceq 'balanced')) { $i++; continue }
+                if ($a -ceq '--yes' -or $a -ceq '--keep-settings' -or $a -ceq '--preset=strict' -or $a -ceq '--preset=balanced' -or $a -cmatch '^--netshield=[a-z,]{1,200}$') { continue }
+                Stop-Install "ABA_ARGS may only hold install, --yes, --keep-settings, --preset strict or balanced, and --netshield=...; it has `"$a`"." ''
+            }
+        }
+        if ($env:ABA_NETSHIELD) {
+            if ($env:ABA_NETSHIELD -notmatch '^[a-z,]{1,200}$') { Stop-Install 'ABA_NETSHIELD must be lists separated by commas, like malware,ads (or default, all, off).' '' }
+            $argv += "--netshield=$($env:ABA_NETSHIELD)"
+        }
+        try {
+            if (-not $admin -and -not $env:ABA_ARGS) {
+                # --yes doesn't ask for administrator rights by itself: ask
+                # here, the way aba does (its own window, kept open at the end).
+                $p = Start-Process -FilePath $exe -ArgumentList ($argv + '--elevated-pause') -Verb RunAs -PassThru -Wait
+                $code = $p.ExitCode
+            } else {
+                & $exe $argv
+                $code = $LASTEXITCODE
+            }
+        } catch {
+            if ((Test-Declined $_) -or "$_" -match 'canceled by the user|operation was canceled') {
+                Stop-Install 'Setup needs administrator rights, and the Windows prompt was declined.' 'Run the command again and choose Yes.'
+            }
+            # Refused by Windows itself ("An Application Control policy has
+            # blocked this file", or an antivirus): say why in words.
+            if ($sacOn -or "$_" -match 'Application Control|Smart App Control|policy has blocked') {
+                Stop-Install 'Windows blocked ABA''s program: Smart App Control (or a company''s app policy) only lets signed or known programs run, and ABA''s aren''t signed yet.' $sacHint
+            }
+            if ("$_" -match 'virus|potentially unwanted') {
+                Stop-Install 'Windows Security (or another antivirus) took ABA''s program for a threat and stopped it.' 'ABA plants fake passwords and watches who opens them, which some antivirus programs mistake for malware. If you trust this download, allow it in your antivirus and run the command again.'
+            }
+            throw
+        }
 
         # Pick up the PATH change, so `aba` works in this window right away.
         $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-        $installed = Test-Path (Join-Path $env:ProgramFiles 'File Access Monitor\aba.exe')
+        $installed = Test-Path $installedExe
+        $app = Join-Path (Get-ProgramFiles) 'File Access Monitor\aba-app.exe'
         Write-Host ''
         if ($code -eq 0 -and $installed) {
             Say $ok 'A Better Antivirus is installed.'
+            if (-not $wasThere -and -not $env:ABA_ARGS -and (Test-Path $app)) {
+                # A first install: the app shows ABA around and ends with the safe test.
+                Say $arrow 'Opening ABA' 'Green' 'Windows asks for permission; ABA then shows you around'
+                try { Start-Process -FilePath $app -ArgumentList '--elevate' } catch { Write-Host '   Open it from the Start menu: ABA' -ForegroundColor $dim }
+            } elseif (-not (Test-Path $app)) {
+                Write-Host '   Phone alerts, the clipper and miner traps and NetShield are off. Turn them on with ' -NoNewline -ForegroundColor $dim
+                Write-Host 'aba configure' -NoNewline -ForegroundColor Green
+                Write-Host ' (as administrator).' -ForegroundColor $dim
+            }
             Write-Host '   Type ' -NoNewline -ForegroundColor $dim
             Write-Host 'aba' -NoNewline -ForegroundColor Green
             Write-Host ' for the dashboard, or ' -NoNewline -ForegroundColor $dim
@@ -236,6 +465,7 @@
             Write-Host ''
         }
     } finally {
+        foreach ($h in $held) { if ($h) { $h.Dispose() } }
         # aba.exe copied itself into Program Files; the download isn't needed any more.
         if ($dir) { Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue }
     }

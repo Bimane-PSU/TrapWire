@@ -138,3 +138,54 @@ func TestSandboxed(t *testing.T) {
 		}
 	}
 }
+
+// A folder that isn't there yet is looked at again next time: the program
+// an installer puts there a moment later is root's at once, not "in a
+// folder you can write to" for a minute.
+func TestRootOnlyForgetsAFolderThatWasMissing(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to make a root-only folder (run it in Docker)")
+	}
+	dir := filepath.Join("/opt", "aba-rootonly-"+filepath.Base(t.TempDir()))
+	prog := filepath.Join(dir, "lib", "prog")
+	if ok, why := RootOnly(prog); ok || !strings.Contains(why, "doesn't exist") {
+		t.Fatalf("before: %v %q", ok, why)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	write(t, prog, "#!/bin/sh\n")
+	if ok, why := RootOnly(prog); !ok {
+		t.Fatalf("installed a moment later: %q", why)
+	}
+}
+
+// ABA's own app, copied by `aba install` (or ABA's signed updates) into
+// ABA's program folder, where no package lists it: vouched for by ABA's
+// package, only at that very path and only while both files are root's alone.
+func TestABAsOwnAppIsVouchedForByItsPackage(t *testing.T) {
+	app, packaged := "/usr/local/lib/file-access-monitor/aba-app", "/usr/lib/a-better-antivirus/aba-app"
+	fs := func(root map[string]bool, owners map[string]string) files {
+		return files{
+			resolve:  func(p string) (string, error) { return p, nil },
+			rootOnly: func(p string) (bool, string) { return root[p], "" },
+			owner:    func(p string) string { return owners[p] },
+		}
+	}
+	good := fs(map[string]bool{app: true, packaged: true}, map[string]string{packaged: "a-better-antivirus"})
+	if r, ok := abaApp(app, good); !ok || !r.Valid || r.Signer != "a-better-antivirus" {
+		t.Fatalf("ABA's installed app: %+v %v", r, ok)
+	}
+	for name, c := range map[string]struct {
+		path string
+		fs   files
+	}{
+		"a copy anywhere else, named the same":     {"/home/u/.local/bin/aba-app", good},
+		"a copy in another root folder":            {"/opt/x/aba-app", good},
+		"ABA's app where others can write":         {app, fs(map[string]bool{packaged: true}, map[string]string{packaged: "a-better-antivirus"})},
+		"no package of ABA's (installed by hand)":  {app, fs(map[string]bool{app: true, packaged: true}, nil)},
+		"the package's app where others can write": {app, fs(map[string]bool{app: true}, map[string]string{packaged: "a-better-antivirus"})},
+	} {
+		if r, ok := abaApp(c.path, c.fs); ok || r.Valid {
+			t.Errorf("vouched for %s", name)
+		}
+	}
+}
