@@ -56,7 +56,7 @@ func TestJSONSuccess(t *testing.T) {
 		t.Fatalf("want exactly one line (the result), got %q", lines)
 	}
 	res := lastResult(t, lines)
-	if !res.OK || !strings.Contains(res.Message, "A Better Antivirus") {
+	if !res.OK || !strings.Contains(res.Message, "TrapWire") {
 		t.Fatalf("got %+v", res)
 	}
 }
@@ -110,7 +110,7 @@ func TestScanModes(t *testing.T) {
 }
 
 func TestPlainMessage(t *testing.T) {
-	if got := plainMessage("▄▀█ █▄▄ ▄▀█   A Better Antivirus\n█▀█ █▄█ █▀█   doctor\nService running\n"); got != "Service running" {
+	if got := plainMessage("▀▀▀  █ █   TrapWire\n █   █▄█   doctor\nService running\n"); got != "Service running" {
 		t.Fatalf("banner kept: %q", got)
 	}
 	in := "\x1b[32m✓\x1b[0m killed NitroGen-Free.exe (pid 9120)\n\n ✗ kill pid 9188: access denied\n  Press Enter to close this window…\n"

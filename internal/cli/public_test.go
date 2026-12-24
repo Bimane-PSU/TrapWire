@@ -38,7 +38,7 @@ func TestPublicCLIJSON(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"--json", "--version"}, "A Better Antivirus"},
+		{[]string{"--json", "--version"}, "TrapWire"},
 		{[]string{"--json=1", "help", "status"}, "--once"},
 		{[]string{"--yes", "status", "--help", "--json=true"}, "--once"},
 		{[]string{"--json", "update", "-y", "--help"}, "--check"},

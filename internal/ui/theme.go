@@ -1,9 +1,8 @@
-// Package ui holds ABA's terminal look: colours, layout helpers, the
+// Package ui holds TrapWire's terminal look: colours, layout helpers, the
 // install wizard, the live status dashboard and the step runner.
 //
-// One palette everywhere: green for "protected / yes / go", red for danger,
-// amber for "look at this", sky for information, and two greys for
-// secondary text. Everything adapts to light terminals.
+// The terminal uses the warm, high-contrast monochrome palette in DESIGN.md.
+// Everything adapts to light and dark terminals.
 package ui
 
 import (
@@ -22,16 +21,16 @@ import (
 )
 
 var (
-	Leaf   = lipgloss.AdaptiveColor{Light: "#1E8A4C", Dark: "#7BD88F"}
-	Jaw    = lipgloss.AdaptiveColor{Light: "#C4314B", Dark: "#FF6B85"}
-	Amber  = lipgloss.AdaptiveColor{Light: "#B26B00", Dark: "#FFC66D"}
-	Sky    = lipgloss.AdaptiveColor{Light: "#1F6FB2", Dark: "#7CC4FF"}
-	Muted  = lipgloss.AdaptiveColor{Light: "#5B6472", Dark: "#9AA3B2"}
-	Faint  = lipgloss.AdaptiveColor{Light: "#9CA3AF", Dark: "#5C6370"}
-	Border = lipgloss.AdaptiveColor{Light: "#D1D5DB", Dark: "#3B4252"}
-	Text   = lipgloss.AdaptiveColor{Light: "#111827", Dark: "#E5E9F0"}
-	Ink    = lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#0B1F12"} // text on a green fill
-	Shade  = lipgloss.AdaptiveColor{Light: "#E5E7EB", Dark: "#2A303B"} // quiet fills (blurred buttons, empty bar)
+	Leaf   = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Jaw    = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Amber  = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Sky    = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Muted  = lipgloss.AdaptiveColor{Light: "#5B5A55", Dark: "#C7C5BE"}
+	Faint  = lipgloss.AdaptiveColor{Light: "#8C8A84", Dark: "#8C8A84"}
+	Border = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Text   = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Ink    = lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#141413"}
+	Shade  = lipgloss.AdaptiveColor{Light: "#F0EFEA", Dark: "#272724"}
 
 	Bold    = lipgloss.NewStyle().Bold(true).Foreground(Text)
 	Plain   = lipgloss.NewStyle().Foreground(Text)
@@ -79,14 +78,14 @@ func Width() int {
 
 // ---- logo ----
 
-// The wordmark: "ABA" in half-block letters, two rows tall.
-var logoRows = [2]string{"▄▀█ █▄▄ ▄▀█", "█▀█ █▄█ █▀█"}
+// A compact TW monogram in two rows.
+var logoRows = [2]string{"▀▀▀  █ █", " █   █▄█"}
 
-// Logo renders the wordmark with a soft green gradient.
+// Logo renders the monochrome wordmark.
 func Logo() []string {
-	from, to := [3]float64{0x9B, 0xF0, 0xAA}, [3]float64{0x3F, 0xB8, 0xAF}
+	from, to := [3]float64{0xFA, 0xF9, 0xF5}, [3]float64{0xFA, 0xF9, 0xF5}
 	if !lipgloss.HasDarkBackground() {
-		from, to = [3]float64{0x1E, 0x8A, 0x4C}, [3]float64{0x0F, 0x76, 0x6E}
+		from, to = [3]float64{0x14, 0x14, 0x13}, [3]float64{0x14, 0x14, 0x13}
 	}
 	var out []string
 	for _, row := range logoRows {
@@ -112,7 +111,7 @@ func lerp(a, b, t float64) int { return int(a + (b-a)*t + 0.5) }
 // the name, and what this screen is.
 func Banner(subtitle string) string {
 	logo := Logo()
-	name := Bold.Render("A Better Antivirus")
+	name := Bold.Render("TrapWire")
 	return " " + logo[0] + "   " + name + "\n" + " " + logo[1] + "   " + Dim.Render(subtitle)
 }
 
