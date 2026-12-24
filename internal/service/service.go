@@ -318,6 +318,7 @@ func (s *server) run(ctx context.Context, ctl <-chan svcctl.Signal) error {
 	// The "ABA isn't running" warning, for installs from before it (or with
 	// it taken away): see package watchdog.
 	go s.safe("watchdog", func() { s.checkWatchers(true) })
+	s.watchBehavior(subCtx)
 
 	// Events from one process are handled in order (so they aggregate into
 	// one alert) while different processes never wait on each other, nor

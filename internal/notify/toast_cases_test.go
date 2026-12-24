@@ -337,6 +337,9 @@ var toastCases = []toastCase{
 	{"VPN connected", func() *alerts.Alert {
 		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierInfo, Status: "noted", Title: "A VPN connected", Privacy: &alerts.Privacy{What: "vpn", Detail: "ProtonVPN"}}
 	}, StyleNote, "A VPN connected", "ProtonVPN is connected. Nothing to do if it's yours.", "", []string{"details"}},
+	{"keyboard-monitoring API imported by a background app", func() *alerts.Alert {
+		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierWarn, Status: alerts.StatusNoted, Title: "Possible keyboard monitoring", Process: &alerts.Process{PID: 4242, Image: `C:\Users\you\AppData\Local\key.exe`}, Privacy: &alerts.Privacy{What: "keylogger", App: "key.exe", Detail: "GetAsyncKeyState"}}
+	}, StyleWarn, "Possible keyboard monitoring", "key.exe imports GetAsyncKeyState, an API used for keyboard monitoring. This is a heuristic warning, not proof that it records keystrokes.", "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.", []string{"details"}},
 	{"untrusted program read a bait", func() *alerts.Alert {
 		return with(caught(alerts.KindRead, config.TierCritical, gameExe, unsigned, browsers, freeze), func(a *alerts.Alert) {
 			a.Instant, a.Verdict.Untrusted = true, &classify.UntrustedMark{Folder: `D:\Games\Cracked`}
