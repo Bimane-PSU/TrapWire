@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/huh"
@@ -23,6 +24,7 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/doctor"
 	"github.com/vulnix0x4/a-better-antivirus/internal/install"
+	"github.com/vulnix0x4/a-better-antivirus/internal/logx"
 	"github.com/vulnix0x4/a-better-antivirus/internal/notify"
 	"github.com/vulnix0x4/a-better-antivirus/internal/paths"
 	"github.com/vulnix0x4/a-better-antivirus/internal/people"
@@ -1288,10 +1290,28 @@ func notifyCmd() *cobra.Command {
 			// Closed by the service (answered elsewhere, replaced, the
 			// service stopping): its dialog goes with it.
 			notify.EndChildrenOnSignal()
+			tg := notify.NewTelegramNotifierFromEnv()
+			telegramLog := logx.New(paths.LogFile(), false)
+			var telegramWG sync.WaitGroup
+			defer telegramWG.Wait()
+			sendTelegram := func(w notify.Words) {
+				if !tg.Enabled() {
+					return
+				}
+				telegramWG.Add(1)
+				go func() {
+					defer telegramWG.Done()
+					if err := tg.SendWords(w); err != nil {
+						telegramLog.Printf("Telegram alert failed: %v", err)
+					}
+				}()
+			}
 			if demo {
 				// Preview the alert UI with fake data; the buttons do nothing.
 				a := demoAlert()
-				notify.Show(popupToast(notify.PlanFor(a), notify.Language("")))
+				w := popupToast(notify.PlanFor(a), notify.Language(""))
+				sendTelegram(w)
+				notify.Show(w)
 				notify.ShowPopup(a, "")
 				return nil
 			}
@@ -1330,6 +1350,7 @@ func notifyCmd() *cobra.Command {
 				if env.FollowUp {
 					w.Tag = notify.FollowUpTag(a)
 				}
+				sendTelegram(w)
 				notify.Show(w)
 			}
 			// Streamer mode (the person's own setting, package streamer):
