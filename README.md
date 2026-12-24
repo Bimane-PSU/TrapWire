@@ -12,6 +12,14 @@ configured protection policy.
 - Decoy data and bait-file monitoring on Windows, macOS, and Linux.
 - Process, file, and network context for recorded alerts.
 - Dashboard and command-line workflows to review and respond to alerts.
+- Optional Windows privacy heuristics warn about background programs importing
+  keyboard-monitoring APIs. These heuristic alerts do not freeze or terminate
+  a process.
+- A possible screen-capture warning requires capture-related imports, at least
+  three recent image files in temporary or profile app-data folders, and
+  outbound traffic from the same process while network recording is active.
+  The correlation is supporting evidence only; it does not prove that the
+  process created or sent those files.
 - Optional Telegram notifications; credentials are read only from environment
   variables and are never stored in the repository.
 

@@ -211,6 +211,8 @@
   "reason.privacy.from": "Adres: {from}",
   "head.privacy.keylogger": "Olası klavye takibi",
   "body.privacy.keylogger": "{name}, klavye takibinde kullanılabilen {detail} API'sini içe aktarıyor. Bu sezgisel bir uyarıdır; tuşları kaydettiğinin kanıtı değildir.",
+  "head.privacy.spyware": "Olası ekran yakalama",
+  "body.privacy.spyware": "{name}, ekran yakalama API'lerini ({detail}) içe aktarıyor. Yakın zamanda görüntü dosyaları ve giden ağ etkinliği de görüldü; ancak bu, ekranı yakalayıp gönderdiğini kanıtlamaz.",
   "reason.privacy.heuristic": "Bazı meşru uygulamalar da bu API'leri kullanır. Programı tanımıyorsanız ABA'daki ayrıntılarını inceleyin.",
   "head.privacy.startup": "Yeni bir şey kendiliğinden başlıyor",
   "body.privacy.startup": "{name} kendini bu bilgisayarla başlayanlara ekledi: {detail}.",

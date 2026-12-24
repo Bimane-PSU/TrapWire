@@ -216,6 +216,8 @@
   "reason.privacy.from": "From {from}",
   "head.privacy.keylogger": "Possible keyboard monitoring",
   "body.privacy.keylogger": "{name} imports {detail}, an API used for keyboard monitoring. This is a heuristic warning, not proof that it records keystrokes.",
+  "head.privacy.spyware": "Possible screen capture",
+  "body.privacy.spyware": "{name} imports screen-capture APIs ({detail}). Recent image files and outbound network activity were also observed, but this doesn't prove it captured or sent a screen.",
   "reason.privacy.heuristic": "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.",
   "head.privacy.startup": "Something new starts by itself",
   "body.privacy.startup": "{name} added itself to what starts with this computer: {detail}.",

@@ -216,6 +216,8 @@
   "reason.privacy.from": "Depuis {from}",
   "head.privacy.keylogger": "Surveillance possible du clavier",
   "body.privacy.keylogger": "{name} importe {detail}, une API de surveillance du clavier. Cet indice heuristique ne prouve pas que le programme enregistre les frappes.",
+  "head.privacy.spyware": "Capture d’écran possible",
+  "body.privacy.spyware": "{name} importe des API de capture d’écran ({detail}). Des fichiers image récents et une activité réseau sortante ont aussi été observés, mais cela ne prouve pas que l’écran a été capturé ou envoyé.",
   "reason.privacy.heuristic": "Certaines applications légitimes utilisent aussi ces API. Si ce programme vous est inconnu, consultez ses détails dans ABA.",
   "head.privacy.startup": "Un nouveau programme démarre tout seul",
   "body.privacy.startup": "{name} s’est ajouté à ce qui démarre avec cet ordinateur : {detail}.",

@@ -211,6 +211,8 @@
   "reason.privacy.from": "Z adresu {from}",
   "head.privacy.keylogger": "Możliwe monitorowanie klawiatury",
   "body.privacy.keylogger": "{name} importuje {detail}, API używane do monitorowania klawiatury. To heurystyczne ostrzeżenie, a nie dowód rejestrowania klawiszy.",
+  "head.privacy.spyware": "Możliwe przechwytywanie ekranu",
+  "body.privacy.spyware": "{name} importuje API przechwytywania ekranu ({detail}). Zaobserwowano też niedawne pliki obrazów i ruch wychodzący, ale nie dowodzi to przechwycenia ani wysłania obrazu ekranu.",
   "reason.privacy.heuristic": "Niektóre legalne aplikacje również używają tych API. Jeśli nie rozpoznajesz programu, sprawdź jego szczegóły w ABA.",
   "head.privacy.startup": "Coś nowego uruchamia się samo",
   "body.privacy.startup": "{name} dodał się do tego, co uruchamia się z tym komputerem: {detail}.",

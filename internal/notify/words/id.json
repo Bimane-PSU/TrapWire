@@ -216,6 +216,8 @@
   "reason.privacy.from": "Dari {from}",
   "head.privacy.keylogger": "Kemungkinan pemantauan papan ketik",
   "body.privacy.keylogger": "{name} memakai {detail}, API yang dapat memantau papan ketik. Ini peringatan heuristik, bukan bukti bahwa ketikan direkam.",
+  "head.privacy.spyware": "Kemungkinan tangkapan layar",
+  "body.privacy.spyware": "{name} memakai API tangkapan layar ({detail}). Berkas gambar terbaru dan aktivitas jaringan keluar juga terlihat, tetapi ini tidak membuktikan bahwa layar direkam atau dikirim.",
   "reason.privacy.heuristic": "Aplikasi sah juga dapat memakai API ini. Jika tidak mengenali programnya, periksa detail peringatan di TrapWire.",
   "head.privacy.startup": "Ada program baru yang berjalan otomatis",
   "body.privacy.startup": "{name} menambahkan dirinya ke daftar program otomatis: {detail}.",

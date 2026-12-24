@@ -216,6 +216,8 @@
   "reason.privacy.from": "De {from}",
   "head.privacy.keylogger": "Possível monitoramento do teclado",
   "body.privacy.keylogger": "{name} importa {detail}, uma API que pode monitorar o teclado. Este é um aviso heurístico, não uma prova de que registra as teclas digitadas.",
+  "head.privacy.spyware": "Possível captura de tela",
+  "body.privacy.spyware": "{name} importa APIs de captura de tela ({detail}). Também foram observados arquivos de imagem recentes e atividade de rede de saída, mas isso não prova que capturou ou enviou uma tela.",
   "reason.privacy.heuristic": "Alguns aplicativos legítimos também usam essas APIs. Se você não reconhecer o programa, confira os detalhes no ABA.",
   "head.privacy.startup": "Algo novo inicia sozinho",
   "body.privacy.startup": "{name} se adicionou ao que inicia com este computador: {detail}.",

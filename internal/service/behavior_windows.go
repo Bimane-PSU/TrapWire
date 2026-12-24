@@ -18,6 +18,7 @@ const keyloggerScanInterval = 5 * time.Minute
 
 func (s *server) watchBehavior(ctx context.Context) {
 	go s.safe("keyboard monitoring scan", func() { s.watchKeylogger(ctx) })
+	go s.safe("screen capture scan", func() { s.watchScreenCapture(ctx) })
 }
 
 func (s *server) watchKeylogger(ctx context.Context) {

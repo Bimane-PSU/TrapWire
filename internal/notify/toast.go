@@ -820,6 +820,9 @@ func privacyPlan(a *alerts.Alert) Plan {
 	case "keylogger":
 		head, body = "head.privacy.keylogger", "body.privacy.keylogger"
 		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
+	case "spyware":
+		head, body = "head.privacy.spyware", "body.privacy.spyware"
+		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
 	case "extension": // startup entries: a browser add-on forced on by a policy (Detail: where from, "" the store)
 		head = "head.privacy.extension"
 		p.Reason = &Msg{Key: "reason.privacy.extStore"}

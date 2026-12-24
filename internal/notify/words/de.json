@@ -216,6 +216,8 @@
   "reason.privacy.from": "Von {from}",
   "head.privacy.keylogger": "Mögliche Tastaturüberwachung",
   "body.privacy.keylogger": "{name} importiert {detail}, eine API zur Tastaturüberwachung. Dieser heuristische Hinweis beweist nicht, dass das Programm Tastenanschläge aufzeichnet.",
+  "head.privacy.spyware": "Mögliche Bildschirmaufnahme",
+  "body.privacy.spyware": "{name} importiert APIs zur Bildschirmaufnahme ({detail}). Außerdem wurden kürzlich Bilddateien und ausgehende Netzwerkaktivität beobachtet. Das beweist jedoch nicht, dass ein Bildschirm aufgenommen oder gesendet wurde.",
   "reason.privacy.heuristic": "Auch legitime Apps verwenden diese APIs. Wenn Sie das Programm nicht kennen, prüfen Sie seine Details in ABA.",
   "head.privacy.startup": "Etwas Neues startet von selbst",
   "body.privacy.startup": "{name} hat sich zu dem hinzugefügt, was mit diesem Computer startet: {detail}.",
