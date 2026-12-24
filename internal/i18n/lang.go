@@ -6,7 +6,7 @@ import "strings"
 // Languages are the ones ABA has words for, English first. A tag is what
 // the page and the catalogs use ("pt-BR": Brazilian Portuguese, also for
 // other kinds of Portuguese).
-var Languages = []string{"en", "es", "pt-BR", "fr", "de", "ru", "uk", "tr", "pl"}
+var Languages = []string{"en", "id", "es", "pt-BR", "fr", "de", "ru", "uk", "tr", "pl"}
 
 // Supported reports whether lang is one of Languages, exactly.
 func Supported(lang string) bool {
@@ -53,6 +53,8 @@ func match(tag string) string {
 	switch base {
 	case "en":
 		return "en"
+	case "id":
+		return "id"
 	case "es":
 		return "es"
 	case "pt":

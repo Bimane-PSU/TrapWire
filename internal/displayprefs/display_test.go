@@ -24,6 +24,9 @@ func TestPortableCodes(t *testing.T) {
 	if got := (Prefs{"dark", "pt-BR", 150, "ice"}).Code(); got != "ABA-DISPLAY-1:dark:ice:pt-BR:150" {
 		t.Fatal(got)
 	}
+	if got := (Prefs{"dark", "id", 150, "ice"}).Code(); got != "ABA-DISPLAY-1:dark:ice:id:150" {
+		t.Fatal(got)
+	}
 	for _, code := range []string{"", "ABA-DISPLAY-2:dark:mint:en:125", "ABA-DISPLAY-1:dark:mint:uk", "ABA-DISPLAY-1:light:mint:en:0125", "ABA-DISPLAY-1:dark:ice:en:130", "ABA-DISPLAY-1:dark:mint:en:125:extra", "ABA-DISPLAY-1:auto:mint:en:125", "ABA-DISPLAY-1:dark:test:en:100", "ABA-DISPLAY-1:light:mint:fr-FR:100", strings.Repeat("x", 70)} {
 		if _, err := Parse(code); err == nil {
 			t.Fatalf("accepted %q", code)

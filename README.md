@@ -44,6 +44,17 @@ $env:TRAPWIRE_TG_CHAT_ID = "<your-chat-id>"
 The `notify --demo` command previews an alert and, when Telegram is configured,
 sends that test notification to the configured chat.
 
+## Bahasa antarmuka
+
+Bahasa notifikasi mengikuti preferensi tampilan. Atur Bahasa Indonesia dari
+CLI dengan:
+
+```powershell
+.\trapwire.exe display language id
+```
+
+Gunakan `system` untuk kembali mengikuti bahasa sistem.
+
 ## Design
 
 The terminal UI follows the warm, high-contrast palette and typography notes in

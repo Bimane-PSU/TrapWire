@@ -72,11 +72,16 @@ func Execute() int {
 }
 
 func newRoot() *cobra.Command {
+	indonesian := ui.LanguageID()
 	root := &cobra.Command{
 		Use:   "aba",
-		Short: "Behavior-based threat monitoring and response.",
-		Long: "TrapWire plants decoy passwords, wallets and app data that honest software has no reason to read.\n" +
-			"When something touches them, it can freeze the reader, cut its internet and alert you.",
+		Short: ui.Text(indonesian, "Behavior-based threat monitoring and response.", "Pemantauan ancaman dan respons berbasis perilaku."),
+		Long: ui.Text(indonesian,
+			"TrapWire plants decoy passwords, wallets and app data that honest software has no reason to read.",
+			"TrapWire menanam sandi, dompet, dan data aplikasi umpan yang tidak perlu dibaca oleh program tepercaya.") + "\n" +
+			ui.Text(indonesian,
+				"When something touches them, it can freeze the reader, cut its internet and alert you.",
+				"Saat umpan disentuh, TrapWire dapat membekukan program, memutus internetnya, dan memberi tahu Anda."),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       Version,
@@ -167,10 +172,15 @@ func renderWelcome() string {
 
 // rootHelp is `aba --help`: the commands people actually use, grouped and aligned.
 func rootHelp(root *cobra.Command) string {
+	indonesian := ui.LanguageID()
 	var b strings.Builder
 	b.WriteString("\n" + ui.Banner(ui.Tagline) + "\n\n")
-	b.WriteString(" " + ui.Dim.Render("TrapWire plants fake passwords, wallets and app data that honest software has no reason") + "\n")
-	b.WriteString(" " + ui.Dim.Render("to read. When something goes for them, it can freeze it, cut its internet and tell you.") + "\n")
+	b.WriteString(" " + ui.Dim.Render(ui.Text(indonesian,
+		"TrapWire plants fake passwords, wallets and app data that honest software has no reason",
+		"TrapWire menanam sandi, dompet, dan data aplikasi umpan yang tidak perlu dibaca")) + "\n")
+	b.WriteString(" " + ui.Dim.Render(ui.Text(indonesian,
+		"to read. When something goes for them, it can freeze it, cut its internet and tell you.",
+		"oleh program tepercaya. Saat disentuh, umpan dapat memicu pembekuan, pemutusan internet, dan peringatan.")) + "\n")
 	// One column width for every group, so all descriptions line up.
 	w := 0
 	for _, c := range root.Commands() {

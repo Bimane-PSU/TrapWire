@@ -58,7 +58,17 @@ func TestDisplayBackupPreviewAndRestore(t *testing.T) {
 	if _, err := run("restore", before, stale); err == nil {
 		t.Fatal("restored stale preview")
 	}
+	if _, err := run("language", "id"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := run("export"); err != nil || !strings.Contains(got, ":id:") {
+		t.Fatalf("language setting not exported: %q %v", got, err)
+	}
+	if _, err := run("language", "id-ID"); err == nil {
+		t.Fatal("accepted a non-catalog language tag")
+	}
+	changed.Lang = "id"
 	if got, _ := run("export"); got != changed.Code() {
-		t.Fatal("lost a later edit")
+		t.Fatalf("lost a later edit or language setting: %q", got)
 	}
 }

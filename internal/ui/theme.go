@@ -112,6 +112,9 @@ func lerp(a, b, t float64) int { return int(a + (b-a)*t + 0.5) }
 func Banner(subtitle string) string {
 	logo := Logo()
 	name := Bold.Render("TrapWire")
+	if subtitle == Tagline {
+		subtitle = Text(LanguageID(), Tagline, "pemantauan dan respons berbasis perilaku.")
+	}
 	return " " + logo[0] + "   " + name + "\n" + " " + logo[1] + "   " + Dim.Render(subtitle)
 }
 
@@ -119,25 +122,27 @@ func Banner(subtitle string) string {
 
 // TierBadge renders a coloured tier label.
 func TierBadge(t config.Tier) string {
+	indonesian := LanguageID()
 	s := lipgloss.NewStyle().Bold(true).Padding(0, 1)
 	switch t {
 	case config.TierCritical:
-		return s.Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#D7263D")).Render("CRITICAL")
+		return s.Foreground(Ink).Background(Text).Render(strings.ToUpper(Text(indonesian, "critical", "kritis")))
 	case config.TierWarn:
-		return s.Foreground(lipgloss.Color("#1A1A1A")).Background(lipgloss.Color("#FFB000")).Render("SUSPICIOUS")
+		return s.Foreground(Ink).Background(Text).Render(strings.ToUpper(Text(indonesian, "suspicious", "mencurigakan")))
 	case config.TierInfo:
-		return s.Foreground(lipgloss.Color("#FFFFFF")).Background(lipgloss.Color("#3B82F6")).Render("INFO")
+		return s.Foreground(Ink).Background(Text).Render("INFO")
 	}
 	return s.Render(strings.ToUpper(string(t)))
 }
 
 // TierWord is a coloured tier name without a background (for tables).
 func TierWord(t config.Tier) string {
+	indonesian := LanguageID()
 	switch t {
 	case config.TierCritical:
-		return Bad.Bold(true).Render("critical")
+		return Bad.Bold(true).Render(Text(indonesian, "critical", "kritis"))
 	case config.TierWarn:
-		return Warn.Render("suspicious")
+		return Warn.Render(Text(indonesian, "suspicious", "mencurigakan"))
 	}
 	return Info.Render("info")
 }
@@ -329,7 +334,7 @@ func randByte() byte {
 func Heading(s string) string { return "\n" + Section.Render(s) }
 
 // Tagline is the one-liner shown under the name.
-const Tagline = "it's not an antivirus. it's a better one."
+const Tagline = "behavior-based monitoring and response."
 
 // ---- forms ----
 

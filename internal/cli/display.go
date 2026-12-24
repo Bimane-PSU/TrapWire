@@ -9,6 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/vulnix0x4/a-better-antivirus/internal/displayprefs"
+	"github.com/vulnix0x4/a-better-antivirus/internal/i18n"
+	"github.com/vulnix0x4/a-better-antivirus/internal/ui"
 )
 
 func displayCmd() *cobra.Command {
@@ -29,6 +31,31 @@ func displayCommands(location func() (string, error)) *cobra.Command {
 	var confirm string
 	export := &cobra.Command{Use: "export", Short: "Print a portable display code", Args: cobra.NoArgs}
 	restore := &cobra.Command{Use: "restore CODE", Short: "Preview a display code, then repeat with the confirmation shown", Args: cobra.ExactArgs(1)}
+	language := &cobra.Command{
+		Use:   "language <code|system>",
+		Short: ui.Text(ui.LanguageID(), "Set the display language", "Atur bahasa tampilan"),
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lang := args[0]
+			if lang != "system" && !i18n.Supported(lang) {
+				return fmt.Errorf("unsupported display language %q", lang)
+			}
+			path, err := location()
+			if err != nil {
+				return err
+			}
+			p, err := displayprefs.Load(path)
+			if err != nil {
+				return errors.New("could not read the saved display settings")
+			}
+			p.Lang = lang
+			if err := displayprefs.Save(path, p); err != nil {
+				return errors.New("could not save the display settings")
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), ui.Text(ui.LanguageID(), "Display language set to ", "Bahasa tampilan diatur ke ")+lang+".")
+			return nil
+		},
+	}
 	restore.Flags().StringVar(&confirm, "confirm", "", "confirmation from this preview")
 	export.RunE = func(cmd *cobra.Command, _ []string) error {
 		path, err := location()
@@ -76,6 +103,6 @@ func displayCommands(location func() (string, error)) *cobra.Command {
 		fmt.Fprintln(cmd.OutOrStdout(), "Display settings saved. Close and reopen ABA to use them.")
 		return nil
 	}
-	c.AddCommand(export, restore)
+	c.AddCommand(export, restore, language)
 	return c
 }

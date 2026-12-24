@@ -62,13 +62,16 @@ func LoadStatus() StatusData {
 }
 
 // actionList says in plain words what happens to a reader of some tier.
-func actionList(acts []config.Action) string {
+func actionList(acts []config.Action, indonesian bool) string {
 	if len(acts) == 0 {
-		return Dim.Render("alert only")
+		return Dim.Render(Text(indonesian, "alert only", "hanya peringatan"))
 	}
 	words := map[config.Action]string{
-		config.ActionFreeze: "frozen", config.ActionBlockProgram: "internet cut", config.ActionKill: "killed",
-		config.ActionIsolate: platform.Capital(platform.PC) + " isolated", config.ActionDisableAdapters: "adapters off",
+		config.ActionFreeze: Text(indonesian, "frozen", "dibekukan"),
+		config.ActionBlockProgram: Text(indonesian, "internet cut", "internet diputus"),
+		config.ActionKill: Text(indonesian, "killed", "dihentikan"),
+		config.ActionIsolate: Text(indonesian, platform.Capital(platform.PC)+" isolated", "komputer terisolasi"),
+		config.ActionDisableAdapters: Text(indonesian, "adapters off", "adaptor jaringan mati"),
 	}
 	var s []string
 	for _, a := range acts {
@@ -85,12 +88,21 @@ func plural(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
+func countIn(n int, one, many string, indonesian bool) string {
+	if indonesian {
+		return fmt.Sprintf("%d %s", n, one)
+	}
+	return plural(n, one, many)
+}
+
 // RenderStatus draws the dashboard.
 func RenderStatus(d StatusData) string {
+	indonesian := LanguageID()
+	text := func(english, translated string) string { return Text(indonesian, english, translated) }
 	var b strings.Builder
 	b.WriteString(Banner(Tagline) + "\n\n")
 	if d.Err != nil {
-		b.WriteString(Bad.Render(IconBad+" ") + d.Err.Error() + "\n\n" + Hint("Set it up with", "aba install") + "\n")
+		b.WriteString(Bad.Render(IconBad+" ") + d.Err.Error() + "\n\n" + Hint(text("Set it up with", "Siapkan dengan"), "aba install") + "\n")
 		return b.String()
 	}
 	cfg, st := d.Cfg, d.State
@@ -101,25 +113,25 @@ func RenderStatus(d StatusData) string {
 	if incident {
 		var lines []string
 		if st.Isolation != nil {
-			line := "This " + platform.PC + " is cut off from the network since " + st.Isolation.Since.Format("Jan 2 15:04")
+			line := text("This "+platform.PC+" is cut off from the network since ", "Komputer ini terputus dari jaringan sejak ") + st.Isolation.Since.Format("Jan 2 15:04")
 			if !d.Limited && st.Isolation.AlertID != "" {
-				line += " (alert " + shortID(st.Isolation.AlertID) + ")"
+				line += text(" (alert ", " (peringatan ") + shortID(st.Isolation.AlertID) + ")"
 			}
 			lines = append(lines, line+".")
 		}
 		if len(st.Frozen) > 0 {
-			lines = append(lines, plural(len(st.Frozen), "process", "processes")+" frozen.")
+			lines = append(lines, countIn(len(st.Frozen), "proses", "proses", indonesian)+text(" frozen.", " dibekukan."))
 		}
 		if len(st.Blocked) > 0 {
-			lines = append(lines, plural(len(st.Blocked), "program", "programs")+" cut off from the internet.")
+			lines = append(lines, countIn(len(st.Blocked), "program", "programs", indonesian)+text(" cut off from the internet.", " diputus dari internet."))
 		}
-		look := Hint("Look at it:", "aba alerts show <id>")
+		look := Hint(text("Look at it:", "Lihat peringatan:"), "aba alerts show <id>")
 		if d.Limited {
-			look = Hint("Look at it:", "aba alerts")
+			look = Hint(text("Look at it:", "Lihat peringatan:"), "aba alerts")
 		}
-		lines = append(lines, "", look+"     "+Hint("Undo everything when safe:", "aba release"))
+		lines = append(lines, "", look+"     "+Hint(text("Undo everything when safe:", "Batalkan semuanya jika aman:"), "aba release"))
 		box := lipgloss.NewStyle().Border(lipgloss.ThickBorder()).BorderForeground(Jaw).Padding(0, 2).Width(w - 2).
-			Render(Bad.Bold(true).Render("● RESPONSE ACTIVE") + "\n" + strings.Join(lines, "\n"))
+			Render(Bad.Bold(true).Render(text("● RESPONSE ACTIVE", "● RESPONS AKTIF")) + "\n" + strings.Join(lines, "\n"))
 		b.WriteString(box + "\n\n")
 	}
 
@@ -131,9 +143,9 @@ func RenderStatus(d StatusData) string {
 	// Match the five-minute heartbeat window in the locked view.
 	fresh := st != nil && !st.Heartbeat.IsZero() && now.Sub(st.Heartbeat) <= 5*time.Minute
 	svcOK := d.Service == svcctl.Running
-	svcLine := Check(svcOK, "Service "+string(d.Service))
+	svcLine := Check(svcOK, text("Service ", "Layanan ")+string(d.Service))
 	if svcOK && !fresh {
-		svcLine = Warn.Render(IconWarn) + " Service running, no recent check-in"
+		svcLine = Warn.Render(IconWarn) + " " + text("Service running, no recent check-in", "Layanan berjalan, belum ada laporan terbaru")
 	} else if svcOK {
 		// People find it among their services and processes and wonder what it is.
 		svcLine += Dim.Render("  " + paths.ServiceDisplayName + ", " + filepath.Base(paths.InstalledService()))
@@ -169,7 +181,7 @@ func RenderStatus(d StatusData) string {
 		}
 	}
 	baitsOK := total > 0 && healthy == total
-	prot = append(prot, Check(baitsOK, fmt.Sprintf("%d of %d baits healthy", healthy, total)))
+	prot = append(prot, Check(baitsOK, text(fmt.Sprintf("%d of %d baits healthy", healthy, total), fmt.Sprintf("%d dari %d umpan berfungsi", healthy, total))))
 	// Stalls (the service not getting to run): said when there were any
 	// this week, or when a tester switched the stall watch on.
 	if st != nil {
@@ -178,7 +190,7 @@ func RenderStatus(d StatusData) string {
 		}
 	}
 	if st != nil && !st.Heartbeat.IsZero() {
-		prot = append(prot, Fainter.Render("last check "+Ago(st.Heartbeat)))
+		prot = append(prot, Fainter.Render(text("last check ", "pemeriksaan terakhir ")+Ago(st.Heartbeat)))
 	}
 
 	// Response card.
@@ -186,16 +198,16 @@ func RenderStatus(d StatusData) string {
 	if d.Limited {
 		// How ABA is set to respond isn't published either: a stealer that can
 		// read "alerts only" knows nothing will stop it.
-		resp = append(resp, Dim.Render("settings    ")+"shown to administrators")
+		resp = append(resp, Dim.Render(text("settings    ", "pengaturan  ")) + text("shown to administrators", "ditampilkan untuk administrator"))
 	} else {
 		resp = append(resp, Bold.Render(cfg.PresetName()))
-		resp = append(resp, Dim.Render("critical    ")+actionList(cfg.Responses[config.TierCritical]))
-		resp = append(resp, Dim.Render("suspicious  ")+actionList(cfg.Responses[config.TierWarn]))
+		resp = append(resp, Dim.Render(text("critical    ", "kritis       "))+actionList(cfg.Responses[config.TierCritical], indonesian))
+		resp = append(resp, Dim.Render(text("suspicious  ", "mencurigakan "))+actionList(cfg.Responses[config.TierWarn], indonesian))
 	}
 	if st != nil && st.Isolation != nil {
-		resp = append(resp, Dim.Render("network     ")+Bad.Bold(true).Render("isolated"))
+		resp = append(resp, Dim.Render(text("network     ", "jaringan     "))+Bad.Bold(true).Render(text("isolated", "terisolasi")))
 	} else {
-		resp = append(resp, Dim.Render("network     ")+Good.Render("online"))
+		resp = append(resp, Dim.Render(text("network     ", "jaringan     "))+Good.Render(text("online", "tersambung")))
 	}
 	ver := "version ?"
 	if st != nil && st.ServiceVersion != "" {
@@ -212,18 +224,18 @@ func RenderStatus(d StatusData) string {
 	resp = append(resp, Fainter.Render(ver))
 
 	// The one line that matters: is this PC protected right now?
-	status := Good.Bold(true).Render("● Protected") + Dim.Render(fmt.Sprintf("  ·  %d baits armed", healthy))
+	status := Good.Bold(true).Render(text("● Protected", "● Terlindungi")) + Dim.Render(text(fmt.Sprintf("  ·  %d baits armed", healthy), fmt.Sprintf("  ·  %d umpan aktif", healthy)))
 	switch {
 	case !svcOK:
-		status = Bad.Bold(true).Render("● Not protected") + Dim.Render("  ·  the service isn't running: ") + Code.Render("aba doctor --fix")
+		status = Bad.Bold(true).Render(text("● Not protected", "● Tidak terlindungi")) + Dim.Render(text("  ·  the service isn't running: ", "  ·  layanan tidak berjalan: ")) + Code.Render("aba doctor --fix")
 	case !fresh:
-		status = Bad.Bold(true).Render("● Not protected") + Dim.Render("  ·  no recent service check-in. Run ") + Code.Render("aba doctor")
+		status = Bad.Bold(true).Render(text("● Not protected", "● Tidak terlindungi")) + Dim.Render(text("  ·  no recent service check-in. Run ", "  ·  layanan belum melapor. Jalankan ")) + Code.Render("aba doctor")
 	case incident:
 		status = "" // The emergency banner above takes precedence over routine checks.
 	case !baitsOK:
-		status = Warn.Bold(true).Render("● Needs attention") + Dim.Render("  ·  some baits are missing or changed: ") + Code.Render("aba doctor --fix")
+		status = Warn.Bold(true).Render(text("● Needs attention", "● Perlu perhatian")) + Dim.Render(text("  ·  some baits are missing or changed: ", "  ·  beberapa umpan hilang atau berubah: ")) + Code.Render("aba doctor --fix")
 	case failedCheck:
-		status = Warn.Bold(true).Render("● Needs attention") + Dim.Render("  ·  a health check failed. Run ") + Code.Render("aba doctor")
+		status = Warn.Bold(true).Render(text("● Needs attention", "● Perlu perhatian")) + Dim.Render(text("  ·  a health check failed. Run ", "  ·  pemeriksaan kesehatan gagal. Jalankan ")) + Code.Render("aba doctor")
 	}
 	if status != "" {
 		b.WriteString(" " + status + "\n\n")
@@ -240,13 +252,13 @@ func RenderStatus(d StatusData) string {
 		}
 		return strings.Join(lines, "\n")
 	}
-	left := Card.Width(half).Render(Section.Render("Protection") + "\n" + fit(prot, half))
-	right := Card.Width(w - 3 - half).Render(Section.Render("Response") + "\n" + fit(resp, w-3-half))
+	left := Card.Width(half).Render(Section.Render(text("Protection", "Perlindungan")) + "\n" + fit(prot, half))
+	right := Card.Width(w - 3 - half).Render(Section.Render(text("Response", "Respons")) + "\n" + fit(resp, w-3-half))
 	if !Cuts() {
 		// Saved to a file or piped: one card above the other, each as wide
 		// as its longest line, so no line is cut or broken in two.
-		left = Card.Render(Section.Render("Protection") + "\n" + strings.Join(prot, "\n"))
-		right = Card.Render(Section.Render("Response") + "\n" + strings.Join(resp, "\n"))
+		left = Card.Render(Section.Render(text("Protection", "Perlindungan")) + "\n" + strings.Join(prot, "\n"))
+		right = Card.Render(Section.Render(text("Response", "Respons")) + "\n" + strings.Join(resp, "\n"))
 		b.WriteString(left + "\n" + right + "\n")
 	} else if w < 70 {
 		b.WriteString(left + "\n" + right + "\n")
@@ -258,26 +270,26 @@ func RenderStatus(d StatusData) string {
 		// suspicious programs are frozen now, not only reported. Said under
 		// the cards, full width, one sentence a line, so the command is never
 		// cut (an 80-column console leaves a card 33 columns).
-		b.WriteString(" " + Warn.Render("Learning mode is gone:") + Dim.Render(" suspicious apps are frozen now.") + "\n" +
-			" " + Hint("See which of yours:", "aba preset --review") + "\n")
+		b.WriteString(" " + Warn.Render(text("Learning mode is gone:", "Mode pembelajaran telah berakhir:")) + Dim.Render(text(" suspicious apps are frozen now.", " aplikasi mencurigakan kini dibekukan.")) + "\n" +
+			" " + Hint(text("See which of yours:", "Lihat aplikasi Anda:"), "aba preset --review") + "\n")
 	}
 
 	// Alerts.
-	b.WriteString(Heading(" Recent alerts") + "\n")
+	b.WriteString(Heading(" "+text("Recent alerts", "Peringatan terbaru")) + "\n")
 	if d.Limited {
 		// What touched which bait is for administrators' eyes only.
 		switch {
 		case d.AlertCount == 0:
-			b.WriteString(Dim.Render("  Nothing has touched your baits yet. ") + Hint("See what a catch looks like:", "aba test") + "\n")
+			b.WriteString(Dim.Render("  "+text("Nothing has touched your baits yet. ", "Belum ada yang menyentuh umpan Anda. ")) + Hint(text("See what a catch looks like:", "Lihat contoh deteksi:"), "aba test") + "\n")
 		case d.OpenCount > 0:
-			b.WriteString("  " + Warn.Render(plural(d.OpenCount, "alert is", "alerts are")+" waiting for your answer") +
-				Dim.Render(fmt.Sprintf(" (%d in total).  ", d.AlertCount)) + Hint("See them:", "aba alerts") + "\n")
+			b.WriteString("  " + Warn.Render(text(plural(d.OpenCount, "alert is", "alerts are")+" waiting for your answer", countIn(d.OpenCount, "peringatan menunggu jawaban", "peringatan menunggu jawaban", indonesian)) +
+				Dim.Render(text(fmt.Sprintf(" (%d in total).  ", d.AlertCount), fmt.Sprintf(" (total %d).  ", d.AlertCount))) + Hint(text("See them:", "Lihat:"), "aba alerts") + "\n")
 		default:
-			b.WriteString(Dim.Render("  "+plural(d.AlertCount, "alert", "alerts")+" in the history, all answered.  ") + Hint("See them:", "aba alerts") + "\n")
+			b.WriteString(Dim.Render("  "+text(plural(d.AlertCount, "alert", "alerts")+" in the history, all answered.  ", countIn(d.AlertCount, "peringatan di riwayat, semuanya sudah ditangani.  ", "peringatan di riwayat, semuanya sudah ditangani.  ", indonesian))) + Hint(text("See them:", "Lihat:"), "aba alerts") + "\n")
 		}
-		b.WriteString(Fainter.Render("  Alerts and baits are only shown to administrators (the commands ask for it).") + "\n")
+		b.WriteString(Fainter.Render("  "+text("Alerts and baits are only shown to administrators (the commands ask for it).", "Peringatan dan umpan hanya ditampilkan kepada administrator (perintah akan meminta izin).")) + "\n")
 	} else if len(d.Alerts) == 0 {
-		b.WriteString(Dim.Render("  Nothing has touched your baits yet. ") + Hint("See what a catch looks like:", "aba test") + "\n")
+		b.WriteString(Dim.Render("  "+text("Nothing has touched your baits yet. ", "Belum ada yang menyentuh umpan Anda. ")) + Hint(text("See what a catch looks like:", "Lihat contoh deteksi:"), "aba test") + "\n")
 	} else {
 		b.WriteString(AlertTable(d.Alerts, w) + "\n")
 	}
@@ -286,21 +298,30 @@ func RenderStatus(d StatusData) string {
 
 // actionTag is what an alert list says about something ABA did ("" for
 // nothing worth a word).
-func actionTag(a config.Action) string {
-	return map[config.Action]string{config.ActionFreeze: "frozen", config.ActionBlockProgram: "internet cut",
-		config.ActionKill: "killed", config.ActionIsolate: platform.Capital(platform.PC) + " isolated", config.ActionDisableAdapters: "adapters off",
-		config.ActionLeftRunning: "left running", config.ActionPutBack: "put back"}[a]
+func actionTag(a config.Action, indonesian bool) string {
+	return map[config.Action]string{
+		config.ActionFreeze:          Text(indonesian, "frozen", "dibekukan"),
+		config.ActionBlockProgram:    Text(indonesian, "internet cut", "internet diputus"),
+		config.ActionKill:            Text(indonesian, "killed", "dihentikan"),
+		config.ActionIsolate:         Text(indonesian, platform.Capital(platform.PC)+" isolated", "komputer terisolasi"),
+		config.ActionDisableAdapters: Text(indonesian, "adapters off", "adaptor jaringan mati"),
+		config.ActionLeftRunning:     Text(indonesian, "left running", "dibiarkan berjalan"),
+		config.ActionPutBack:         Text(indonesian, "put back", "dipulihkan"),
+	}[a]
 }
 
 // AlertTable renders a compact list of alerts.
 func AlertTable(list []*alerts.Alert, w int) string {
+	indonesian := LanguageID()
 	var b strings.Builder
 	whoW := 8 // "PROGRAM", or the longest name up to 22
 	for _, a := range list {
 		whoW = max(whoW, min(lipgloss.Width(alerts.Visible(a.ShownName())), 22)) // (a script by its name, as the app says it)
 	}
 	whatW := w - 2 - 12 - 2 - 12 - 2 - whoW - 2 - 6
-	head := fmt.Sprintf("  %-12s  %-12s  %-*s  %-*s  %s", "WHEN", "SEVERITY", whoW, "PROGRAM", whatW, "WHAT IT READ", "ID")
+	head := fmt.Sprintf("  %-12s  %-12s  %-*s  %-*s  %s",
+		Text(indonesian, "WHEN", "WAKTU"), Text(indonesian, "SEVERITY", "TINGKAT"),
+		whoW, Text(indonesian, "PROGRAM", "PROGRAM"), whatW, Text(indonesian, "WHAT IT READ", "YANG DIBACA"), "ID")
 	b.WriteString(Fainter.Render(head) + "\n")
 	for _, a := range list {
 		when := a.Time.Local().Format("Jan 02 15:04")
@@ -326,7 +347,7 @@ func AlertTable(list []*alerts.Alert, w int) string {
 			}
 			// (once each: a catch that also cut another program's internet
 			// said "internet cut · internet cut", Mac VM, desktop round 6)
-			if tag := actionTag(r.Action); tag != "" && !slices.Contains(tags, tag) {
+			if tag := actionTag(r.Action, indonesian); tag != "" && !slices.Contains(tags, tag) {
 				tags = append(tags, tag)
 			}
 		}
@@ -335,7 +356,7 @@ func AlertTable(list []*alerts.Alert, w int) string {
 		case "resolved":
 			status = Good.Render("✓ " + a.Note)
 			if a.Note == "" {
-				status = Good.Render("✓ resolved")
+				status = Good.Render("✓ " + Text(indonesian, "resolved", "selesai"))
 			}
 		case alerts.StatusNoted:
 			// A privacy or startup alert is a heads-up, not a program judged
