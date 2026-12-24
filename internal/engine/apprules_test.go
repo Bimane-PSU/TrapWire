@@ -59,6 +59,22 @@ func TestAppRuleBaitActions(t *testing.T) {
 	}
 }
 
+func TestBaitReadFreezeIsNotDisabledByPresetOrAppRule(t *testing.T) {
+	for _, actions := range [][]config.Action{
+		nil,
+		{config.ActionBlockProgram},
+		{config.ActionFreeze},
+	} {
+		got := ensureBaitReadFreeze(actions)
+		if !config.Has(got, config.ActionFreeze) {
+			t.Errorf("ensureBaitReadFreeze(%v) = %v", actions, got)
+		}
+		if config.Has(actions, config.ActionFreeze) && len(got) != len(actions) {
+			t.Errorf("existing freeze was duplicated: %v", got)
+		}
+	}
+}
+
 // Walk the same rows Settings offers, through both the choices validator and
 // the actual decision functions. No stores are opened or actions performed.
 func TestAppRuleEveryOfferedChoiceChangesTheDecision(t *testing.T) {

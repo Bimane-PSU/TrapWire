@@ -12,6 +12,7 @@ import (
 	"github.com/vulnix0x4/a-better-antivirus/internal/alerts"
 	"github.com/vulnix0x4/a-better-antivirus/internal/config"
 	"github.com/vulnix0x4/a-better-antivirus/internal/detect"
+	"github.com/vulnix0x4/a-better-antivirus/internal/notify"
 )
 
 const keyloggerScanInterval = 5 * time.Minute
@@ -19,6 +20,8 @@ const keyloggerScanInterval = 5 * time.Minute
 func (s *server) watchBehavior(ctx context.Context) {
 	go s.safe("keyboard monitoring scan", func() { s.watchKeylogger(ctx) })
 	go s.safe("screen capture scan", func() { s.watchScreenCapture(ctx) })
+	go s.safe("process-tree and tunnel scan", func() { s.watchProcessTree(ctx) })
+	go s.safe("new HID and file-burst scan", func() { s.watchHIDBurst(ctx) })
 }
 
 func (s *server) watchKeylogger(ctx context.Context) {
@@ -78,11 +81,29 @@ func (s *server) savePrivacyHeuristic(pid uint32, image, name, what, title, summ
 		Process: &alerts.Process{PID: pid, Image: image},
 		Privacy: &alerts.Privacy{What: what, App: name, Detail: detail},
 	}
+	return s.savePrivacyAlert(alert)
+}
+
+func (s *server) savePrivacyAlert(alert *alerts.Alert) error {
 	if err := s.SaveAlert(alert); err != nil {
 		return err
 	}
 	s.NotifyDesktop(alert)
+	s.sendTelegramAlert(alert)
 	return nil
+}
+
+func (s *server) sendTelegramAlert(alert *alerts.Alert) {
+	tg := notify.NewTelegramNotifierFromEnv()
+	if !tg.Enabled() {
+		return
+	}
+	words := notify.PlanFor(alert).In(notify.PickedLanguage())
+	go func() {
+		if err := tg.SendWords(words); err != nil {
+			s.log.Printf("Telegram alert %s: %v", alert.ID, err)
+		}
+	}()
 }
 
 func behaviorProcessName(name, image string) string {

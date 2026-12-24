@@ -20,6 +20,19 @@ configured protection policy.
   outbound traffic from the same process while network recording is active.
   The correlation is supporting evidence only; it does not prove that the
   process created or sent those files.
+- Windows process-tree and tunnel checks flag suspicious shell launches and
+  traffic to known tunneling-domain suffixes. Domain correlation is unavailable
+  while the network recorder is stopped; process-tree checks continue.
+- Windows also correlates a newly connected USB HID device with a shell launch
+  or a burst of executable/script files in user folders during the following
+  15 seconds. These are heuristic alerts, not proof of BadUSB activity.
+- Process-tree, tunnel, and HID alerts use the configured warning-tier
+  responses when a process was identified. The Alert-only and Balanced presets
+  only notify; Strict freezes the process. A custom warning policy can also
+  block a user-writable executable's network access.
+- Confirmed direct bait reads are frozen immediately, regardless of the
+  warning-tier preset. Recognized antivirus scanner-only passes retain their
+  existing scanner handling.
 - Optional Telegram notifications; credentials are read only from environment
   variables and are never stored in the repository.
 
@@ -59,6 +72,11 @@ three text-only dummy files, then show TrapWire's demo alert. It does not
 install hooks or capture the screen. Telegram is disabled for the demo unless
 `-SendTelegram` is explicitly supplied; use `-DryRun` to test only the
 temporary-file portion.
+
+Run `.\scripts\simulate-safe-process-hid-burst.ps1` to create temporary,
+text-only files with executable/script extensions and run the harmless command
+`cmd.exe /c echo TrapWire safe simulation`. The fake `ngrok.exe` is never
+launched, and the script makes no network connection or input-hook changes.
 
 ## Bahasa antarmuka
 

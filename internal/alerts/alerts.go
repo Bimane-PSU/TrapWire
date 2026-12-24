@@ -1367,6 +1367,10 @@ func Answers(a *Alert, st *config.State) []string {
 		if held {
 			out = append(out, "kill", "resume")
 		}
+	case a.Kind == KindPrivacy && behaviorContainmentPrivacy(a.Privacy):
+		if held {
+			out = append(out, "kill", "resume")
+		}
 	case Trustable(a):
 		if held {
 			out = append(out, "kill", "resume")
@@ -1377,6 +1381,18 @@ func Answers(a *Alert, st *config.State) []string {
 		out = append(out, "release")
 	}
 	return out
+}
+
+func behaviorContainmentPrivacy(p *Privacy) bool {
+	if p == nil {
+		return false
+	}
+	switch p.What {
+	case "process-tree", "tunnel", "hid":
+		return true
+	default:
+		return false
+	}
 }
 
 // Trustable reports whether "It's mine" can be said about alert a's

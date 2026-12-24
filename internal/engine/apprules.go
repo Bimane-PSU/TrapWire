@@ -52,3 +52,10 @@ func baitActionsFor(cfg *config.Config, id string, t config.Tier) []config.Actio
 	}
 	return acts
 }
+
+func ensureBaitReadFreeze(actions []config.Action) []config.Action {
+	if config.Has(actions, config.ActionFreeze) {
+		return actions
+	}
+	return append(append([]config.Action(nil), actions...), config.ActionFreeze)
+}

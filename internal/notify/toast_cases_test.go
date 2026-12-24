@@ -343,6 +343,20 @@ var toastCases = []toastCase{
 	{"screen-capture APIs and independent recent-file/network signals", func() *alerts.Alert {
 		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierWarn, Status: alerts.StatusNoted, Title: "Possible screen capture", Process: &alerts.Process{PID: 4242, Image: `C:\Users\you\AppData\Local\capture.exe`}, Privacy: &alerts.Privacy{What: "spyware", App: "capture.exe", Detail: "BitBlt; 3 recent image files; outbound network activity"}}
 	}, StyleWarn, "Possible screen capture", "capture.exe imports screen-capture APIs (BitBlt; 3 recent image files; outbound network activity). Recent image files and outbound network activity were also observed, but this doesn't prove it captured or sent a screen.", "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.", []string{"details"}},
+	{"suspicious process tree", func() *alerts.Alert {
+		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierWarn, Status: alerts.StatusNoted,
+			Process: &alerts.Process{PID: 4242, Image: `C:\Users\you\Downloads\runner.exe`},
+			Privacy: &alerts.Privacy{What: "process-tree", App: "runner.exe", Detail: "parent PID 41; child PID 4242"}}
+	}, StyleWarn, "Suspicious process relationship", "runner.exe started a shell or script process from an untrusted context. This behavioral signal is not proof of malicious activity.", "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.", []string{"details"}},
+	{"tunneling-domain traffic", func() *alerts.Alert {
+		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierWarn, Status: alerts.StatusNoted,
+			Process: &alerts.Process{PID: 4242, Image: `C:\Users\you\Downloads\runner.exe`},
+			Privacy: &alerts.Privacy{What: "tunnel", App: "runner.exe", Detail: "edge.ngrok.io"}}
+	}, StyleWarn, "Possible tunneling connection", "runner.exe sent traffic to a domain associated with tunneling. Legitimate development workflows can use these services too.", "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.", []string{"details"}},
+	{"new HID correlated with a shell or file burst", func() *alerts.Alert {
+		return &alerts.Alert{ID: caseID, Kind: alerts.KindPrivacy, Tier: config.TierWarn, Status: alerts.StatusNoted,
+			Privacy: &alerts.Privacy{What: "hid", App: "USB HID device", Detail: "new device and recent shell launch"}}
+	}, StyleWarn, "Possible BadUSB or HID activity", "A new USB HID device was followed by a shell launch or a burst of executable or script files in user folders.", "Some legitimate apps use these APIs too. If you don't recognize this program, check its details in ABA.", []string{"details"}},
 	{"untrusted program read a bait", func() *alerts.Alert {
 		return with(caught(alerts.KindRead, config.TierCritical, gameExe, unsigned, browsers, freeze), func(a *alerts.Alert) {
 			a.Instant, a.Verdict.Untrusted = true, &classify.UntrustedMark{Folder: `D:\Games\Cracked`}

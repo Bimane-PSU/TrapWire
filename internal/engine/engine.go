@@ -2070,6 +2070,9 @@ func (e *Engine) handle(oa *detect.Access, preFrozen []uint32) (releasedProvisio
 			// or ransomware that deletes what it has encrypted a copy of.
 			return nil
 		}
+		if !real && access == "read" {
+			return ensureBaitReadFreeze(baitActionsFor(cfg, baitID, t))
+		}
 		if !real && !trap && !evading && len(swept) < sweepApps && len(wrecked) < wreckFolders && kindSwept == nil && (access == "read" || access == "write" || access == "delete") {
 			return baitActionsFor(cfg, baitID, t)
 		}

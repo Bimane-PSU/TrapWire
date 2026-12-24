@@ -823,6 +823,15 @@ func privacyPlan(a *alerts.Alert) Plan {
 	case "spyware":
 		head, body = "head.privacy.spyware", "body.privacy.spyware"
 		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
+	case "process-tree":
+		head, body = "head.privacy.proctree", "body.privacy.proctree"
+		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
+	case "tunnel":
+		head, body = "head.privacy.tunnel", "body.privacy.tunnel"
+		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
+	case "hid":
+		head, body = "head.privacy.hid", "body.privacy.hid"
+		p.Reason = &Msg{Key: "reason.privacy.heuristic"}
 	case "extension": // startup entries: a browser add-on forced on by a policy (Detail: where from, "" the store)
 		head = "head.privacy.extension"
 		p.Reason = &Msg{Key: "reason.privacy.extStore"}
@@ -835,6 +844,15 @@ func privacyPlan(a *alerts.Alert) Plan {
 		return p
 	}
 	p.Head, p.Body = Msg{Key: head}, []Msg{{Key: body, Vars: vars}}
+	if a.Did(config.ActionFreeze) && a.Did(config.ActionBlockProgram) {
+		p.Style = StyleStopped
+		p.Body = append(p.Body, Msg{Key: "did.frozenCut"})
+	} else if a.Did(config.ActionFreeze) {
+		p.Style = StyleStopped
+		p.Body = append(p.Body, Msg{Key: "did.frozen"})
+	} else if a.Did(config.ActionBlockProgram) {
+		p.Body = append(p.Body, Msg{Key: "did.cut"})
+	}
 	return p
 }
 
@@ -865,9 +883,25 @@ func buttonsFor(a *alerts.Alert) []string {
 				out = append(out, ButtonMalware)
 			}
 			out = append(out, ButtonMine)
+		case a.Kind == alerts.KindPrivacy && behaviorContainmentPrivacy(a.Privacy):
+			if held {
+				out = append(out, ButtonMalware, ButtonMine)
+			}
 		}
 	}
 	return append(out, ButtonDetails)
+}
+
+func behaviorContainmentPrivacy(p *alerts.Privacy) bool {
+	if p == nil {
+		return false
+	}
+	switch p.What {
+	case "process-tree", "tunnel", "hid":
+		return true
+	default:
+		return false
+	}
 }
 
 // ---- names and paths ----

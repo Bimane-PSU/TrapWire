@@ -112,10 +112,24 @@ func screenCaptureImportEvidence(imports []string) []string {
 // RecentImageFiles counts recent image files without reading their contents.
 // It checks each root and one directory level below it, with fixed work caps.
 func RecentImageFiles(roots []string, since time.Time) (int, error) {
+	return RecentFilesWithExtensions(roots, since, []string{".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"})
+}
+
+// RecentFilesWithExtensions counts recent files without reading their contents.
+// It checks each root and one directory level below it, with fixed work caps.
+func RecentFilesWithExtensions(roots []string, since time.Time, extensions []string) (int, error) {
 	const (
 		maxDirectories = 128
 		maxEntries     = 10000
 	)
+	wanted := make(map[string]bool, len(extensions))
+	for _, ext := range extensions {
+		ext = strings.ToLower(ext)
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		wanted[ext] = true
+	}
 	seenRoots := map[string]bool{}
 	queue := make([]imageDirectory, 0, len(roots))
 	for _, root := range roots {
@@ -126,7 +140,7 @@ func RecentImageFiles(roots []string, since time.Time) (int, error) {
 		seenRoots[strings.ToLower(root)] = true
 		queue = append(queue, imageDirectory{path: root})
 	}
-	directories, entries, images := 0, 0, 0
+	directories, entries, found := 0, 0, 0
 	for len(queue) > 0 && directories < maxDirectories && entries < maxEntries {
 		dir := queue[0]
 		queue = queue[1:]
@@ -135,7 +149,7 @@ func RecentImageFiles(roots []string, since time.Time) (int, error) {
 			if os.IsNotExist(err) || os.IsPermission(err) {
 				continue
 			}
-			return images, err
+			return found, err
 		}
 		directories++
 		for _, item := range items {
@@ -147,17 +161,17 @@ func RecentImageFiles(roots []string, since time.Time) (int, error) {
 				queue = append(queue, imageDirectory{path: filepath.Join(dir.path, item.Name()), depth: 1})
 				continue
 			}
-			if item.IsDir() || !isImageFile(item.Name()) {
+			if item.IsDir() || !wanted[strings.ToLower(filepath.Ext(item.Name()))] {
 				continue
 			}
 			info, err := item.Info()
 			if err != nil || !info.Mode().IsRegular() || info.ModTime().Before(since) {
 				continue
 			}
-			images++
+			found++
 		}
 	}
-	return images, nil
+	return found, nil
 }
 
 func isImageFile(name string) bool {
