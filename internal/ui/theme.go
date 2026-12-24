@@ -21,19 +21,19 @@ import (
 )
 
 var (
-	Leaf   = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Jaw    = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Amber  = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Sky    = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Muted  = lipgloss.AdaptiveColor{Light: "#5B5A55", Dark: "#C7C5BE"}
-	Faint  = lipgloss.AdaptiveColor{Light: "#8C8A84", Dark: "#8C8A84"}
-	Border = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Text   = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
-	Ink    = lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#141413"}
-	Shade  = lipgloss.AdaptiveColor{Light: "#F0EFEA", Dark: "#272724"}
+	Leaf      = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Jaw       = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Amber     = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Sky       = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Muted     = lipgloss.AdaptiveColor{Light: "#5B5A55", Dark: "#C7C5BE"}
+	Faint     = lipgloss.AdaptiveColor{Light: "#8C8A84", Dark: "#8C8A84"}
+	Border    = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	TextColor = lipgloss.AdaptiveColor{Light: "#141413", Dark: "#FAF9F5"}
+	Ink       = lipgloss.AdaptiveColor{Light: "#FFFFFF", Dark: "#141413"}
+	Shade     = lipgloss.AdaptiveColor{Light: "#F0EFEA", Dark: "#272724"}
 
-	Bold    = lipgloss.NewStyle().Bold(true).Foreground(Text)
-	Plain   = lipgloss.NewStyle().Foreground(Text)
+	Bold    = lipgloss.NewStyle().Bold(true).Foreground(TextColor)
+	Plain   = lipgloss.NewStyle().Foreground(TextColor)
 	Dim     = lipgloss.NewStyle().Foreground(Muted)
 	Fainter = lipgloss.NewStyle().Foreground(Faint)
 	Good    = lipgloss.NewStyle().Foreground(Leaf)
@@ -41,7 +41,7 @@ var (
 	Warn    = lipgloss.NewStyle().Foreground(Amber)
 	Info    = lipgloss.NewStyle().Foreground(Sky)
 	Code    = lipgloss.NewStyle().Foreground(Leaf).Bold(true)
-	Title   = lipgloss.NewStyle().Bold(true).Foreground(Text).MarginBottom(1)
+	Title   = lipgloss.NewStyle().Bold(true).Foreground(TextColor).MarginBottom(1)
 	Section = lipgloss.NewStyle().Bold(true).Foreground(Leaf)
 
 	Card = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(Border).Padding(0, 2)
@@ -126,11 +126,11 @@ func TierBadge(t config.Tier) string {
 	s := lipgloss.NewStyle().Bold(true).Padding(0, 1)
 	switch t {
 	case config.TierCritical:
-		return s.Foreground(Ink).Background(Text).Render(strings.ToUpper(Text(indonesian, "critical", "kritis")))
+		return s.Foreground(Ink).Background(TextColor).Render(strings.ToUpper(Text(indonesian, "critical", "kritis")))
 	case config.TierWarn:
-		return s.Foreground(Ink).Background(Text).Render(strings.ToUpper(Text(indonesian, "suspicious", "mencurigakan")))
+		return s.Foreground(Ink).Background(TextColor).Render(strings.ToUpper(Text(indonesian, "suspicious", "mencurigakan")))
 	case config.TierInfo:
-		return s.Foreground(Ink).Background(Text).Render("INFO")
+		return s.Foreground(Ink).Background(TextColor).Render("INFO")
 	}
 	return s.Render(strings.ToUpper(string(t)))
 }
@@ -202,7 +202,7 @@ func Rule(width int) string {
 
 // Callout is an amber "heads up" line with a ! marker, wrapped to width.
 func Callout(text string, width int) string {
-	body := lipgloss.NewStyle().Width(width - 2).Foreground(Text).Render(text)
+	body := lipgloss.NewStyle().Width(width - 2).Foreground(TextColor).Render(text)
 	lines := strings.Split(body, "\n")
 	for i := range lines {
 		if i == 0 {
@@ -346,7 +346,7 @@ func Theme() *huh.Theme {
 	f := &t.Focused
 	f.Base = lipgloss.NewStyle().PaddingLeft(2).BorderStyle(lipgloss.ThickBorder()).BorderLeft(true).BorderForeground(Leaf)
 	f.Card = f.Base
-	f.Title = lipgloss.NewStyle().Foreground(Text).Bold(true)
+	f.Title = lipgloss.NewStyle().Foreground(TextColor).Bold(true)
 	f.NoteTitle = lipgloss.NewStyle().Foreground(Leaf).Bold(true).MarginBottom(1)
 	f.Description = lipgloss.NewStyle().Foreground(Muted)
 	f.ErrorIndicator = lipgloss.NewStyle().Foreground(Jaw).SetString(" *")
@@ -354,17 +354,17 @@ func Theme() *huh.Theme {
 	f.SelectSelector = lipgloss.NewStyle().Foreground(Leaf).Bold(true).SetString("› ")
 	f.NextIndicator = lipgloss.NewStyle().Foreground(Leaf).MarginLeft(1).SetString("→")
 	f.PrevIndicator = lipgloss.NewStyle().Foreground(Leaf).MarginRight(1).SetString("←")
-	f.Option = lipgloss.NewStyle().Foreground(Text)
+	f.Option = lipgloss.NewStyle().Foreground(TextColor)
 	f.MultiSelectSelector = lipgloss.NewStyle().Foreground(Leaf).Bold(true).SetString("› ")
-	f.SelectedOption = lipgloss.NewStyle().Foreground(Text)
+	f.SelectedOption = lipgloss.NewStyle().Foreground(TextColor)
 	f.SelectedPrefix = lipgloss.NewStyle().Foreground(Leaf).Bold(true).SetString("✓ ")
 	f.UnselectedOption = lipgloss.NewStyle().Foreground(Muted)
 	f.UnselectedPrefix = lipgloss.NewStyle().Foreground(Faint).SetString("· ")
 	f.TextInput.Cursor = lipgloss.NewStyle().Foreground(Leaf)
-	f.TextInput.CursorText = lipgloss.NewStyle().Foreground(Text)
+	f.TextInput.CursorText = lipgloss.NewStyle().Foreground(TextColor)
 	f.TextInput.Placeholder = lipgloss.NewStyle().Foreground(Faint)
 	f.TextInput.Prompt = lipgloss.NewStyle().Foreground(Leaf)
-	f.TextInput.Text = lipgloss.NewStyle().Foreground(Text)
+	f.TextInput.Text = lipgloss.NewStyle().Foreground(TextColor)
 	f.FocusedButton = button.Foreground(Ink).Background(Leaf).Bold(true)
 	f.BlurredButton = button.Foreground(Muted).Background(Shade)
 	f.Next = f.FocusedButton

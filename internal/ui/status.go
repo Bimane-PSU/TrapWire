@@ -88,9 +88,9 @@ func plural(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
-func countIn(n int, one, many string, indonesian bool) string {
+func countIn(n int, one, many, translated string, indonesian bool) string {
 	if indonesian {
-		return fmt.Sprintf("%d %s", n, one)
+		return fmt.Sprintf("%d %s", n, translated)
 	}
 	return plural(n, one, many)
 }
@@ -120,10 +120,10 @@ func RenderStatus(d StatusData) string {
 			lines = append(lines, line+".")
 		}
 		if len(st.Frozen) > 0 {
-			lines = append(lines, countIn(len(st.Frozen), "proses", "proses", indonesian)+text(" frozen.", " dibekukan."))
+			lines = append(lines, countIn(len(st.Frozen), "process", "processes", "proses", indonesian)+text(" frozen.", " dibekukan."))
 		}
 		if len(st.Blocked) > 0 {
-			lines = append(lines, countIn(len(st.Blocked), "program", "programs", indonesian)+text(" cut off from the internet.", " diputus dari internet."))
+			lines = append(lines, countIn(len(st.Blocked), "program", "programs", "program", indonesian)+text(" cut off from the internet.", " diputus dari internet."))
 		}
 		look := Hint(text("Look at it:", "Lihat peringatan:"), "aba alerts show <id>")
 		if d.Limited {
@@ -282,10 +282,10 @@ func RenderStatus(d StatusData) string {
 		case d.AlertCount == 0:
 			b.WriteString(Dim.Render("  "+text("Nothing has touched your baits yet. ", "Belum ada yang menyentuh umpan Anda. ")) + Hint(text("See what a catch looks like:", "Lihat contoh deteksi:"), "aba test") + "\n")
 		case d.OpenCount > 0:
-			b.WriteString("  " + Warn.Render(text(plural(d.OpenCount, "alert is", "alerts are")+" waiting for your answer", countIn(d.OpenCount, "peringatan menunggu jawaban", "peringatan menunggu jawaban", indonesian)) +
+			b.WriteString("  " + Warn.Render(countIn(d.OpenCount, "alert is waiting for your answer", "alerts are waiting for your answer", "peringatan menunggu jawaban", indonesian)) +
 				Dim.Render(text(fmt.Sprintf(" (%d in total).  ", d.AlertCount), fmt.Sprintf(" (total %d).  ", d.AlertCount))) + Hint(text("See them:", "Lihat:"), "aba alerts") + "\n")
 		default:
-			b.WriteString(Dim.Render("  "+text(plural(d.AlertCount, "alert", "alerts")+" in the history, all answered.  ", countIn(d.AlertCount, "peringatan di riwayat, semuanya sudah ditangani.  ", "peringatan di riwayat, semuanya sudah ditangani.  ", indonesian))) + Hint(text("See them:", "Lihat:"), "aba alerts") + "\n")
+			b.WriteString(Dim.Render("  "+countIn(d.AlertCount, "alert in the history, all answered.  ", "alerts in the history, all answered.  ", "peringatan di riwayat, semuanya sudah ditangani.  ", indonesian)) + Hint(text("See them:", "Lihat:"), "aba alerts") + "\n")
 		}
 		b.WriteString(Fainter.Render("  "+text("Alerts and baits are only shown to administrators (the commands ask for it).", "Peringatan dan umpan hanya ditampilkan kepada administrator (perintah akan meminta izin).")) + "\n")
 	} else if len(d.Alerts) == 0 {

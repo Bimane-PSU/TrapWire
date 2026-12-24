@@ -52,6 +52,14 @@ $env:TRAPWIRE_TG_CHAT_ID = "<your-chat-id>"
 The `notify --demo` command previews an alert and, when Telegram is configured,
 sends that test notification to the configured chat.
 
+## Safe simulation
+
+Run `.\scripts\simulate-safe-privacy-notification.ps1` to create and remove
+three text-only dummy files, then show TrapWire's demo alert. It does not
+install hooks or capture the screen. Telegram is disabled for the demo unless
+`-SendTelegram` is explicitly supplied; use `-DryRun` to test only the
+temporary-file portion.
+
 ## Bahasa antarmuka
 
 Bahasa notifikasi mengikuti preferensi tampilan. Atur Bahasa Indonesia dari
